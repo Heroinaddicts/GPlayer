@@ -14,7 +14,16 @@ cmake -DBUILD_DIRECTORY="$work/build" \
     -P GameSprout/GPlayer/Platforms/Linux/BuildServerTemplate.cmake
 ```
 
-首次配置由 GPhysics 下载并核对锁定的 Jolt 版本。已有同版源码时，在 `-P` 前增加 `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT=/绝对路径/JoltPhysics`，该目录应包含 `Build/CMakeLists.txt`。切换工具链时使用独立缓存。
+命令默认同时构建 Jolt 与 NVIDIA PhysX CPU。新建项目时，macOS 默认选择 Jolt，Linux 等其他平台默认选择 PhysX。导出 Linux 服务器时保留项目中已保存的 `PhysicsBackend`，例如从 macOS 导出的 Jolt 项目在 Linux 上仍使用 Jolt。
+
+首次配置由 GPhysics 下载并核对所选后端的锁定版本。已有同版源码时，在 `-P` 前传入对应的绝对路径。
+
+| 参数 | 所需文件 |
+| --- | --- |
+| `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT=/路径/JoltPhysics` | `Build/CMakeLists.txt` |
+| `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_PHYSX=/路径/PhysX` | `physx/include/foundation/PxPhysicsVersion.h`，参数指向包含 `physx/` 的仓库根目录 |
+
+仅需 Jolt 时追加 `-DGPHYSICS_ENABLE_PHYSX=OFF`，仅需 PhysX 时追加 `-DGPHYSICS_ENABLE_JOLT=OFF`。至少保留一个后端。每次调用重新指定后端和本地源码路径，省略参数会恢复默认双开并清除之前的路径覆盖。切换工具链时使用独立缓存。项目或 [--physics-backend](../../Tests/Hosting/README.md#启动时选择物理后端) 选择未编入模板的后端时，服务器启动失败。
 
 脚本检查两个 ELF 的架构和动态依赖，去除符号后校验新服务器的复制模块版本，再写入指定模板目录并输出 SHA-256。目标目录可不存在、为空，或仅包含 `GameSproutServer` 和 `libGRuntime.so`。遇到符号链接、子目录或其他文件会停止，不清空目录。将两件产物一起放入 Windows 编辑器的 `Bin/ServerTemplate/linux-amd64/`。目标 Linux 机器需要相匹配的 glibc 与 libstdc++。
 
@@ -26,7 +35,7 @@ cmake -DBUILD_DIRECTORY="$work/build" \
 
 更新时，原目录中的 x86-64 ELF 可以缺少标记。新服务器的标记缺失、重复、格式错误或与当前头文件不符时，构建在安装任一新文件前停止，原模板保持不变。此时检查本次构建采用的 Server 源码、Framework 头文件和工具脚本是否来自同一版本，重新构建模板与项目脚本。
 
-在仓库根目录可用以下命令运行[轻量校验](../../Tests/Hosting/check_server_template.py)。它在 Linux 临时目录中使用上述交叉工具链和真实安装脚本构建微型 ELF，覆盖异常标记拒绝、无标记旧目录重建和 SDK 升版，无需下载 Jolt 或启动游戏。
+在仓库根目录可用以下命令运行[轻量校验](../../Tests/Hosting/check_server_template.py)。它在 Linux 临时目录中使用上述交叉工具链和真实安装脚本构建微型 ELF，覆盖双后端参数、同缓存切换、异常标记拒绝、无标记旧目录重建和 SDK 升版，无需下载物理 SDK 或启动游戏。
 
 ```sh
 python3 -B GameSprout/GPlayer/Tests/Hosting/check_server_template.py

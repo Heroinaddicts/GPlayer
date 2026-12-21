@@ -7,6 +7,7 @@ import sys
 
 MAC = sys.platform == "darwin"
 LINUX = sys.platform == "linux"
+DEFAULT_PHYSICS_BACKEND = "Jolt" if MAC else "PhysX"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 LOGIC = "libGameLogic.so" if LINUX else "libGameLogic.dylib" if MAC else "GameLogic.dll"
 RUNTIME = "libGRuntime.so" if LINUX else "libGRuntime.dylib" if MAC else "GRuntime.dll"

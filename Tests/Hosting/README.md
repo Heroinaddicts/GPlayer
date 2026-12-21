@@ -72,9 +72,21 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 | `GameLogic.dll` | 必需 `GetGameSproutGameLogic`。内置复制由脚本工具另行导出 `GetGameSproutFrameworkReplicationVersion`，返回 [ReplicationModuleVersion](../../../GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h) 的当前值 2。编辑器的自定义 Host 构建要求同一 DLL 同时提供服务端和客户端入口。 |
 | `Game/Server.json` | 仅含 `{"buildId":"b102","hostProtocol":1}` 这两个字段。按项目替换构建 ID，应与 Hosting 注册值一致。 |
 | `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。 |
-| `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置与真实场景资源。启动时必须能解析并加载首个启用场景。 |
+| `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置版本 3，顶层 `PhysicsBackend` 必填，取值为 `Jolt` 或 `PhysX`。启动时必须能解析并加载首个启用场景。 |
 
-脚本与宿主的二进制契约覆盖命令规约器、事件服务等跨动态库接口。工程用当前 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。这是本地模块检查，连接握手仍使用 `GS.REPL.1`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
+工程用 Runtime ABI 8、脚本 ABI 19 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
+
+## 启动时选择物理后端
+
+新建项目时，macOS 默认使用 Jolt，其他平台默认使用 NVIDIA PhysX CPU。GPlayer 和 GameSproutServer 启动时读取包内项目设置。跨平台打包保留明确选择，例如在 macOS 上保存为 Jolt 的项目导出 Linux 服务器后仍使用 Jolt。
+
+两端都可追加一次 `--physics-backend Jolt` 或 `--physics-backend=PhysX`，两种写法均支持两个后端，大小写必须一致。服务器仍以 `--hosted` 开头。覆盖只对本进程有效，不修改文件。两端先完整校验项目设置，参数非法、重复、项目字段缺失或所选后端不可用都会导致启动失败，不会改选另一后端。
+
+Runtime 接受设置后，宿主向标准输出单独写一行 `PhysicsBackend=Jolt` 或 `PhysicsBackend=PhysX`。客户端入场回执仍须匹配完整的 `GS_CLIENT_CONNECTED` 行。服务器仍通过原 HTTP 控制面上报就绪、心跳和错误，启动参数和报告不携带额外的 Hosting 字段。
+
+内置复制通过可靠有序 UDP 发送 `GS.REPL.2 <实例 ID> <场景 GUID> <场景 LocalID> <实际物理后端> <席位>`。服务器先核对后端，再分配席位并发送初始快照。后端不一致时回复 `GS.REPL.2 PHYSICS_BACKEND_MISMATCH`，客户端报错退出，服务器人数不变。客户端确认首个快照后，服务器才回复 `GS.REPL.2 READY`。自定义 Host 继续使用项目自己的入场协议。
+
+双后端构建在 [check_replication.py](check_replication.py) 的常规参数后加 `--physics-backends` 单独复测。脚本检查平台默认值，再用临时包验证两种项目设置和双向启动覆盖。每轮先拒绝后端不同的客户端，再用同一席位重试并加入第二个客户端，核对人数和项目文件内容。
 
 ## 自定义 Host 接入
 
@@ -154,6 +166,16 @@ Windows 分别占用默认回环地址 `127.0.0.1` 和指定地址 `127.0.0.2` �
 `ServerFixture --replication` 在运行前生成场景，含相机、Hero，以及服务器初始化时会删除的作者子节点 StartupOnly。`check_replication.py` 仅在服务器工作目录写操作序号。客户端没有这个文件，两次入场都必须在首个回调看不到 StartupOnly。客户端首次收到的生命值分别是 100 和 90，之后两个客户端都要收到 80、70、60。验证每个进程的完整读数序列及退出码，详见[验收记录和故障定位](../../../../Documents/GameSproutFramework/Replication.md)。
 
 用于迭代时可向 [check_replication.py](check_replication.py) 传 `--logic` 指向由本夹具生成的 DLL，以替代 `--compiler`。正式验收应使用编译器路径，覆盖脚本生成、运行和传输。单独跑本测试时保留 `--no-tests=error`，以免遗漏编译器参数后空跑。
+
+双后端构建可复用这组宿主单独验证[物理后端准入](#启动时选择物理后端)。
+
+```powershell
+python -B -u GameSprout/GPlayer/Tests/Hosting/check_replication.py --physics-backends `
+    --server "$work/check/ServerPackage/Release/GameSproutServer.exe" `
+    --player "$work/check/Release/GPlayer.exe" `
+    --fixture "$work/check/Tests/Hosting/Release/ServerFixture.exe" `
+    --compiler "$compiler"
+```
 
 ### 真实 Hosting 分配与释放
 

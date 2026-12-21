@@ -2,6 +2,7 @@
 #include "HostingControl.h"
 #include "PackagedGameLogic.h"
 #include "PlayerPackage.h"
+#include "PhysicsLaunch.h"
 #include "Replication/LocalReplication.h"
 #include "Replication/GameLogicSymbol.h"
 #include <GameSproutFramework/ReplicationApi.h>
@@ -15,6 +16,7 @@
 #include <csignal>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <thread>
 
 GSF_EMBED_REPLICATION_VERSION();
@@ -104,7 +106,8 @@ class World {
 public:
     ~World() { Shutdown(); }
 
-    void Open(const fs::path& root, HostingControl& control, std::string_view directIPv4) {
+    void Open(const fs::path& root, HostingControl& control, std::string_view directIPv4,
+              std::optional<PhysicsBackend> physics) {
         std::string error;
         if (!Package.Open(root / "Game", error)) {
             std::cerr << "Game/Player.json: " << error << '\n';
@@ -118,7 +121,14 @@ public:
             throw Failure{"init", "SCRIPT_DOMAIN_FAILED"};
         Runtime->SetResourceProvider(&Package);
         Runtime->SetInputEnabled(false);
-        if (!Package.LoadProjectSettings(*Runtime, error)) throw Failure{"load", "INVALID_PROJECT_SETTINGS"};
+        if (!Package.LoadProjectSettings(*Runtime, error, physics)) {
+            // Keep the failure report stable. Do not echo project values or
+            // parser text into the hosted process log.
+            std::cerr << "Game/ProjectSettings.json: "
+                      << (error.find("PhysicsBackend") != std::string::npos
+                          ? "expected PhysicsBackend Jolt or PhysX" : "cannot load project settings") << '\n';
+            throw Failure{"load", "INVALID_PROJECT_SETTINGS"};
+        }
 
 #if defined(__APPLE__)
         Library = GPlayer::OpenMacGameLogic((root / "libGameLogic.dylib").c_str());
@@ -231,7 +241,7 @@ public:
     }
 };
 
-int Run(std::string_view directIPv4) {
+int Run(std::string_view directIPv4, std::optional<PhysicsBackend> physics) {
     HostingControl control;
     control.Open();
     try {
@@ -242,7 +252,7 @@ int Run(std::string_view directIPv4) {
             throw Failure{"init", "BUILD_MISMATCH"};
         }
         World world;
-        world.Open(root, control, directIPv4);
+        world.Open(root, control, directIPv4, physics);
         const bool drained = world.Simulate(control);
         if (!world.Shutdown()) throw Failure{"drain", "END_EXECUTION_FAILED"};
         if (drained) control.Drained();
@@ -257,6 +267,7 @@ int Run(std::string_view directIPv4) {
 
 int main(int argc, char** argv) {
     std::string_view directIPv4;
+    std::optional<GRuntime::PhysicsBackend> physics;
     bool valid = argc >= 2 && std::string_view(argv[1]) == "--hosted";
 #if defined(_WIN32)
     if (!GameSproutFrameTiming::Prefix()) {
@@ -269,6 +280,14 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
         if (arg.starts_with("--frame-timing=")) continue;
 #endif
+        if (GPlayer::IsPhysicsOption(arg)) {
+            std::string error;
+            if (!GPlayer::ParsePhysicsOption(index, argc, argv, physics, error)) {
+                std::cerr << "GameSproutServer: " << error << '\n';
+                return 1;
+            }
+            continue;
+        }
         constexpr std::string_view prefix = "--direct-ipv4=";
         if (!directIPv4.empty() || !arg.starts_with(prefix)) {
             valid = false;
@@ -280,13 +299,13 @@ int main(int argc, char** argv) {
         valid = directIPv4 == "0.0.0.0" || GPlayer::IsGameIPv4(directIPv4);
     }
     if (!valid) {
-        std::cerr << "GameSproutServer requires --hosted [--direct-ipv4=A.B.C.D]\n";
+        std::cerr << "GameSproutServer requires --hosted [--direct-ipv4=A.B.C.D] [--physics-backend Jolt|PhysX]\n";
         return 1;
     }
     std::signal(SIGINT, Interrupt);
     std::signal(SIGTERM, Interrupt);
     try {
-        return Run(directIPv4);
+        return Run(directIPv4, physics);
     } catch (...) {
         // Do not log launch JSON, credentials, project context or transport bodies.
         std::cerr << "GameSproutServer: launch or control authorization failed\n";

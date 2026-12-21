@@ -4,6 +4,7 @@
 #include "PlayerFixture.h"
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -12,6 +13,8 @@
 namespace {
 namespace fs = std::filesystem;
 using Mode = GRuntime::AntiAliasingMode;
+using Backend = GRuntime::PhysicsBackend;
+constexpr auto DefaultBackend = GRuntime::DefaultPhysicsBackend;
 
 void Check(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -38,6 +41,8 @@ int main() {
         Check(runtime != nullptr, "Cannot load the matching Runtime SDK");
         runtime->SetResourceProvider(&package);
         Check(runtime->GetProjectSettings().AntiAliasing == Mode::Off, "Runtime default must be Off");
+        Check(runtime->GetProjectSettings().PhysicsBackend == DefaultBackend, "Runtime platform default mismatch");
+        const auto defaultName = ProjectSettingsFormat::PhysicsBackendName(DefaultBackend);
         const auto path = fixture.Directory / "ProjectSettings.json";
         GRuntime::RuntimeProjectSettings settings;
         settings.Tags.push_back({1, "Player"});
@@ -46,12 +51,24 @@ int main() {
                  std::pair{Mode::Off, "Off"}, std::pair{Mode::SSAA4x, "SSAA4x"}}) {
             settings.AntiAliasing = mode;
             const auto encoded = ProjectSettingsFormat::EncodeDocument(settings);
-            Check(encoded["Version"].asUInt() == 2 && encoded["AntiAliasing"] == name,
-                "Unexpected packaged anti-aliasing format");
+            Check(encoded["Version"].asUInt() == 3 && encoded["AntiAliasing"] == name &&
+                encoded["PhysicsBackend"] == defaultName, "Unexpected packaged settings format");
             Write(path, PreparedResources::JsonText(encoded));
             Check(package.LoadProjectSettings(*runtime, error), error);
             Check(runtime->GetProjectSettings() == settings, "Packaged settings differ from Runtime settings");
             std::cout << "Loaded " << name << '\n';
+        }
+
+        auto document = ProjectSettingsFormat::EncodeDocument(settings);
+        document["PhysicsBackend"] = DefaultBackend == Backend::Jolt ? "PhysX" : "Jolt";
+        const auto original = PreparedResources::JsonText(document);
+        Write(path, original);
+        Check(package.LoadProjectSettings(*runtime, error, DefaultBackend), error);
+        Check(runtime->GetProjectSettings() == settings, "Override must select only the requested backend");
+        {
+            std::ifstream file(path, std::ios::binary);
+            Check(std::string(std::istreambuf_iterator<char>(file), {}) == original,
+                "A launch override changed the packaged document");
         }
 
         GRuntime::IScene* scene = nullptr;
@@ -66,7 +83,21 @@ int main() {
                 "Missing packaged settings diagnostic for " + std::string(field) + ": " + error);
             Check(runtime->GetProjectSettings() == settings, "Failed load changed Runtime settings");
         };
-        auto document = ProjectSettingsFormat::EncodeDocument(settings);
+        const auto rejectBackend = [&] {
+            Write(path, PreparedResources::JsonText(document));
+            reject("PhysicsBackend");
+            error.clear();
+            Check(!package.LoadProjectSettings(*runtime, error, DefaultBackend) &&
+                error.find("PhysicsBackend") != std::string::npos, "Override hid an invalid backend");
+            Check(runtime->GetProjectSettings() == settings, "Failed override changed Runtime settings");
+        };
+        document.removeMember("PhysicsBackend");
+        rejectBackend();
+        for (const auto& invalid : {Json::Value("physx"), Json::Value(""), Json::Value(1), Json::Value()}) {
+            document["PhysicsBackend"] = invalid;
+            rejectBackend();
+        }
+        document["PhysicsBackend"] = defaultName;
         document.removeMember("AntiAliasing");
         Write(path, PreparedResources::JsonText(document));
         reject("AntiAliasing");
@@ -76,7 +107,7 @@ int main() {
             reject("AntiAliasing");
         }
         document["AntiAliasing"] = "Off";
-        document["Version"] = 3;
+        document["Version"] = 4;
         Write(path, PreparedResources::JsonText(document));
         reject("Version");
         Check(fs::remove(path), "Cannot remove packaged settings");

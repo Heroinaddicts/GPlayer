@@ -1,6 +1,7 @@
 #include "PlayerPackage.h"
 #include "PreparedProjectSettings.h"
 #include "ValueBinary.h"
+#include <iostream>
 #include <set>
 
 namespace GPlayer {
@@ -116,12 +117,26 @@ bool Package::IsMissing(const GRuntime::ResourceReference& reference) {
         !_Artifacts.contains({PreparedResources::CanonicalGuid(reference.Guid), reference.LocalID});
 }
 
-bool Package::LoadProjectSettings(GRuntime::IGRuntime& runtime, std::string& error) const {
+bool Package::LoadProjectSettings(GRuntime::IGRuntime& runtime, std::string& error,
+                                  std::optional<GRuntime::PhysicsBackend> backend) const {
     const auto path = _Directory / "ProjectSettings.json";
     std::string text;
     GRuntime::RuntimeProjectSettings settings;
-    return ReadTextFile(path, text, error) && ProjectSettingsFormat::Decode(text, settings, error) &&
-        runtime.SetProjectSettings(settings, error);
+    // Always validate the packaged document first. An override only affects
+    // this Runtime and must never hide invalid data or rewrite the package.
+    if (!ReadTextFile(path, text, error) || !ProjectSettingsFormat::Decode(text, settings, error)) return false;
+    if (backend) settings.PhysicsBackend = *backend;
+    const auto selected = ProjectSettingsFormat::PhysicsBackendName(settings.PhysicsBackend);
+    if (!runtime.SetProjectSettings(settings, error) ||
+        runtime.GetProjectSettings().PhysicsBackend != settings.PhysicsBackend) {
+        // The hosted server may only log validated names, not the Runtime's
+        // free-form diagnostic or the contents of the project document.
+        std::cerr << "Game/ProjectSettings.json: cannot apply PhysicsBackend=" << selected << '\n';
+        if (error.empty()) error = "Runtime did not apply the requested physics backend";
+        return false;
+    }
+    std::cout << "PhysicsBackend=" << selected << std::endl;
+    return true;
 }
 
 bool Package::LoadFirstScene(GRuntime::IGRuntime& runtime,

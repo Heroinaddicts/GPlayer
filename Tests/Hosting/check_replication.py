@@ -12,13 +12,14 @@ import queue
 import select
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 
-from package_layout import LOGIC, NO_WINDOW, RUNTIME, stage
+from package_layout import DEFAULT_PHYSICS_BACKEND, LOGIC, NO_WINDOW, RUNTIME, stage
 
 from check_hosting import Handler, LOOPBACK, launch_server, receive
 from check_clients import clean
@@ -113,11 +114,11 @@ def prepare_packages(root, args, logic, *, clients=("a", "b")):
     return server, players
 
 
-def launch_client(stack, players, index, port, instance, host):
+def launch_client(stack, players, index, port, instance, host, *, options=()):
     exe = players[index - 1]
     return Process(stack, subprocess.Popen(
         [exe, "--headless", "--multiplayer", "--host=" + host, f"--port={port}",
-         "--transport=udp", f"--instance={instance}", f"--client-index={index}"],
+         "--transport=udp", f"--instance={instance}", f"--client-index={index}", *options],
         cwd=exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         creationflags=NO_WINDOW), f"client{index}")
 
@@ -276,7 +277,7 @@ def check_updates(a, b, step, *, late_join):
 
 
 @contextmanager
-def local_server(server, *, bind=None):
+def local_server(server, *, bind=None, options=()):
     host = server.parent
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as free:
         free.bind((bind or LOOPBACK, 0))
@@ -284,7 +285,7 @@ def local_server(server, *, bind=None):
     with http.server.HTTPServer((LOOPBACK, 0), Handler) as controller, ExitStack() as stack:
         controller.timeout = 12
         srv = Process(stack, launch_server(controller, port, server, "b102", cwd=host,
-                      options=["--direct-ipv4=" + bind] if bind else [],
+                      options=[*options, "--direct-ipv4=" + bind] if bind else options,
                       listener=dict(host=LOOPBACK, port=port, transport="udp")), "server")
         receive(controller, "ready", 1, lease=40)
         reports, stop = queue.Queue(), threading.Event()
@@ -312,8 +313,56 @@ def local_server(server, *, bind=None):
         srv.finish()
 
 
+def physics_backends(root, server, players):
+    # Only the temporary fixture changes its project default. The two hosts
+    # must not rewrite it, even on failed admission or after an override.
+    paths = list(root.rglob("Game/ProjectSettings.json"))
+    assert len(paths) == 3, paths
+    originals = {path: path.read_bytes() for path in paths}
+    default = DEFAULT_PHYSICS_BACKEND
+    alternate = "PhysX" if default == "Jolt" else "Jolt"
+    assert all(json.loads(data)["PhysicsBackend"] == default for data in originals.values()), default
+    print("PASS platform default", sys.platform, default)
+    for backend, other, override in ((default, alternate, False), (alternate, default, True),
+                                     (alternate, default, False), (default, alternate, True)):
+        if backend == alternate and not override:
+            for path, data in originals.items():
+                write_json(path, dict(json.loads(data), PhysicsBackend=backend))
+        before = {path: path.read_bytes() for path in paths}
+        server_args = ["--physics-backend=" + backend] if override else []
+        client_args = ["--physics-backend", backend] if override else []
+        with local_server(server, options=server_args) as (stack, srv, port, count):
+            srv.expect("PhysicsBackend=" + backend)
+            wrong = launch_client(stack, players, 1, port, "inst-1", LOOPBACK,
+                                  options=["--physics-backend=" + other])
+            wrong.finish(1)
+            wrong.check("PhysicsBackend=", [other])
+            wrong.check("GS_CLIENT_CONNECTED ", [])
+            wrong.check("INITIAL ", [])
+            assert any("PHYSICS_BACKEND_MISMATCH" in line for line in wrong.lines), wrong.lines
+            count(0)
+            clients = []
+            for seat in (1, 2):
+                client = launch_client(stack, players, seat, port, "inst-1", LOOPBACK, options=client_args)
+                clients.append(client)
+                client.expect(f"GS_CLIENT_CONNECTED {seat} inst-1")
+                client.expect("INITIAL 100 1")
+                client.check("PhysicsBackend=", [backend])
+            count(2)
+            for client in clients:
+                client.child.stdin.write(b"stop\n")
+                client.child.stdin.flush()
+            for client in clients:
+                client.finish()
+        assert all(path.read_bytes() == data for path, data in before.items())
+        print("PASS physics backend", backend, "override" if override else "project",
+              "mismatch rejected, seat reused, two clients admitted, settings unchanged")
+
+
 def run(root, args, logic):
     server, players = prepare_packages(root, args, logic)
+    if args.physics_backends:
+        return physics_backends(root, server, players)
     if sys.platform == "win32":
         direct_connection(server, players)
         # Only the game listener is wildcard. The control protocol is still
@@ -355,14 +404,33 @@ def run(root, args, logic):
     print("PASS real server and two Players, late join, owner changes, rollback, subtree and Health deltas")
 
 
+def remove_test_tree(work):
+    # The process stacks have reaped all children. Windows may still hold an
+    # executable briefly. Retry only access/sharing violations for up to 3.15 s.
+    for attempt in range(7):
+        try:
+            info = work.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise RuntimeError(f"Refusing to clean a linked test root: {work}")
+            shutil.rmtree(work)  # Do not follow nested symlinks or Windows junctions.
+            return
+        except OSError as error:
+            if attempt == 6 or getattr(error, "winerror", None) not in (5, 32):
+                raise
+            time.sleep(.05 * 2**attempt)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--physics-backends", action="store_true", help="Require a Jolt + PhysX CPU build")
     for arg in ("server", "player", "fixture"):
         parser.add_argument("--" + arg, type=Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--compiler", type=Path)
     source.add_argument("--logic", type=Path)
     arguments = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="gp-") as folder:
-        work = Path(folder).resolve()
+    work = Path(tempfile.mkdtemp(prefix="gp-")).absolute()
+    try:
         run(work, arguments, arguments.logic or compile_project(work / "p", arguments.compiler.resolve()))
+    finally:
+        remove_test_tree(work)

@@ -22,9 +22,11 @@ bool CheckPipe(void* library, std::string_view tail, bool valid) {
     if (ends[0] != STDIN_FILENO) close(ends[0]);
 
     GPlayer::LocalMultiplayer client;
+    GameSproutHost::ClientHostLaunch launch;
+    launch.Transport = "udp";
     bool stop = false;
     std::string error;
-    if (!client.Resolve(library, {}, error) || !client.UsesReplication() ||
+    if (!client.Resolve(library, launch, error) || !client.UsesReplication() ||
         !client.PollStop(stop, error) || stop ||
         write(ends[1], "st", 2) != 2 || !client.PollStop(stop, error) || stop) {
         std::cerr << "Failed to initialize client or buffer partial command: " << error << '\n';

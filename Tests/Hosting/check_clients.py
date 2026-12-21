@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 
-from package_layout import LOGIC, NO_WINDOW, stage
+from package_layout import DEFAULT_PHYSICS_BACKEND, LOGIC, NO_WINDOW, stage
 
 from check_hosting import Handler, LOOPBACK, finish, launch_server, receive
 
@@ -31,6 +31,12 @@ def command_line(player):
             assert b"Loaded GameLogic" not in result.stdout, "malformed arguments reached project code"
 
     run([], 0, b"Opened startup scene")
+    selected = ("PhysicsBackend=" + DEFAULT_PHYSICS_BACKEND).encode()
+    run(["--physics-backend", DEFAULT_PHYSICS_BACKEND], 0, selected)
+    run(["--physics-backend=" + DEFAULT_PHYSICS_BACKEND], 0, selected)
+    for flags in [["--physics-backend"], ["--physics-backend="], ["--physics-backend=jolt"],
+                  ["--physics-backend=PhysX", "--physics-backend", "Jolt"]]:
+        run(flags, 1, b"--physics-backend")
     if sys.platform == "win32":
         with tempfile.TemporaryDirectory() as directory:
             prefix = Path(directory) / "测试 frame"

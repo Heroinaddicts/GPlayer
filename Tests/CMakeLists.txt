@@ -14,6 +14,10 @@ enable_testing()
 add_test(NAME Player.ProjectSettings COMMAND PlayerProjectSettingsChecks)
 set_tests_properties(Player.ProjectSettings PROPERTIES TIMEOUT 30)
 
+add_executable(PlayerPhysicsLaunchChecks PhysicsLaunchChecks.cpp)
+target_link_libraries(PlayerPhysicsLaunchChecks PRIVATE GameSproutHost::Api)
+add_test(NAME Player.PhysicsLaunch COMMAND PlayerPhysicsLaunchChecks)
+
 add_executable(PlayerHostSdkBoundaryChecks HostSdkBoundaryChecks.cpp)
 target_link_libraries(PlayerHostSdkBoundaryChecks PRIVATE GameSproutHost::Api)
 add_test(NAME Player.HostContract.SdkBoundary COMMAND PlayerHostSdkBoundaryChecks)

@@ -1,4 +1,5 @@
 #include "LocalReplication.h"
+#include "Admission.h"
 #include "ReliableUdpLink.h"
 #include <GameSproutFramework/Players.h>
 #include <GameSproutFramework/Replication.h>
@@ -26,13 +27,12 @@ using EventType = ReliableUdpEventType;
 using Bytes = std::vector<std::uint8_t>;
 using Session = GameSproutFramework::ReplicationSession;
 constexpr auto JoinDeadline = std::chrono::seconds(15);
-constexpr std::string_view Admission = "GS.REPL.1 READY";
 constexpr auto MaxSeats = GameSproutFramework::MaxPlayers;
 constexpr unsigned CallsPerTick = 8; // per direction, per connection
 constexpr unsigned MaxQueuedRequests = 32;
 static_assert(MaxSeats <= Link::MaxPeers);
 static_assert(Link::MaxFrameBytes >= GameSproutFramework::MaxReplicationFrameBytes);
-static_assert(Link::MaxQueuedBytes >= GameSproutFramework::MaxReplicationFrameBytes + Admission.size());
+static_assert(Link::MaxQueuedBytes >= GameSproutFramework::MaxReplicationFrameBytes + Admission::Ready.size());
 
 // Request handlers and reply callbacks can synchronously raise scene events.
 // A nested host tick must not drain the link or dispose a live session.
@@ -109,23 +109,6 @@ public:
     }
 };
 
-// One length-prefixed hello identifies a local seat. It contains no Hosting
-// controller data. The peer number used in the replication world is the seat,
-// never Foundation's transient connection handle.
-std::string HelloPrefix(std::string_view instance, const ResourceReference& asset) {
-    return "GS.REPL.1 " + std::string(instance) + " " + asset.Guid + " " + std::to_string(asset.LocalID) + " ";
-}
-
-std::uint32_t ParseSeat(const std::string& prefix, const Bytes& bytes) {
-    if (bytes.size() <= prefix.size() || bytes.size() > prefix.size() + std::to_string(MaxSeats).size()) return 0;
-    const std::string_view hello(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-    if (!hello.starts_with(prefix) || hello[prefix.size()] == '0') return 0;
-    std::uint32_t seat = 0;
-    const auto end = hello.data() + hello.size();
-    const auto parsed = std::from_chars(hello.data() + prefix.size(), end, seat);
-    return parsed.ec == std::errc{} && parsed.ptr == end && seat <= MaxSeats ? seat : 0;
-}
-
 bool Failure(std::string& error, std::string_view detail) {
     error.assign(detail);
     return false;
@@ -166,6 +149,7 @@ bool IsGameIPv4(std::string_view remaining) {
 struct LocalReplicationServer::Impl {
     struct Connection {
         std::uint32_t Seat = 0;
+        bool Rejected = false;
         bool WaitingForAck = false;
         bool Admitted = false;
         std::uint64_t PendingPong = 0;
@@ -192,6 +176,7 @@ struct LocalReplicationServer::Impl {
     bool Ticking = false;
     bool AdmissionQueued = false;
     std::string Prefix;
+    PhysicsBackend Backend{};
     std::map<std::uint32_t, Connection> Connections;
 
     void Drop(std::uint32_t id) {
@@ -205,8 +190,20 @@ struct LocalReplicationServer::Impl {
     bool Receive(std::uint32_t id, Connection& connection, const Bytes& bytes) {
         std::string detail;
         if (!connection.Seat) {
-            const auto seat = ParseSeat(Prefix, bytes);
-            if (!seat || std::any_of(Connections.begin(), Connections.end(),
+            if (connection.Rejected || bytes.empty()) return false;
+            const std::string_view hello(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            const auto request = Admission::ParseHello(Prefix, hello, MaxSeats);
+            if (!request) return false;
+            if (request->Backend != Backend) {
+                // Disconnect would discard the queued diagnostic. Hold no
+                // seat or baseline while the peer closes or the join expires.
+                if (!Channel.Send(id, BytesOf(Admission::Mismatch))) return false;
+                AdmissionQueued = true;
+                connection.Rejected = true;
+                return true;
+            }
+            const auto seat = request->Seat;
+            if (std::any_of(Connections.begin(), Connections.end(),
                 [seat](const auto& pair) { return pair.second.Seat == seat; })) return false;
             if (!World.AddPeer(seat, detail)) return false;
             connection.Seat = seat;
@@ -234,7 +231,7 @@ struct LocalReplicationServer::Impl {
             // The client reports Connected only after this round trip. A transport
             // connection or a queued snapshot alone is insufficient.
             if (!World.AdmitPeer(connection.Seat, detail)) return false;
-            if (!Channel.Send(id, BytesOf(Admission))) return false;
+            if (!Channel.Send(id, BytesOf(Admission::Ready))) return false;
             AdmissionQueued = true;
             connection.Admitted = true;
         }
@@ -266,7 +263,8 @@ ServerHostStatus LocalReplicationServer::Start(IGRuntime& runtime, IScene& scene
     if (launch.Transport != "udp" || launch.ListenHost != "127.0.0.1" || !launch.Port || launch.InstanceID.empty())
         return {ServerHostState::Failed, 0, "init", "REPLICATION_REQUIRES_UDP"};
     auto& state = *_Impl;
-    state.Prefix = HelloPrefix(launch.InstanceID, asset);
+    state.Prefix = Admission::HelloPrefix(launch.InstanceID, asset.Guid, asset.LocalID);
+    state.Backend = runtime.GetProjectSettings().PhysicsBackend;
     const bool listening = directIPv4.empty() ? state.Channel.Listen(launch.Port, MaxSeats)
                                              : state.Channel.ListenDirect(directIPv4, launch.Port, MaxSeats);
     if (!listening)
@@ -435,7 +433,9 @@ bool LocalReplicationClient::Start(IGRuntime& runtime, IScene& scene, const Reso
         return Failure(error, "Framework replication requires an IPv4 reliable UDP endpoint and a valid seat");
     auto& state = *_Impl;
     state.Endpoint = std::string(launch.Host) + ":" + std::to_string(launch.Port);
-    state.Hello = HelloPrefix(launch.InstanceID, asset) + std::to_string(launch.ClientIndex);
+    state.Hello = Admission::Hello(Admission::HelloPrefix(launch.InstanceID, asset.Guid, asset.LocalID),
+                                   runtime.GetProjectSettings().PhysicsBackend, launch.ClientIndex);
+    if (state.Hello.empty()) return Failure(error, "Invalid physics backend for replication");
     if (!state.World.BeginClient(runtime, scene, asset.Guid, launch.ClientIndex, error)) return false;
     if (!state.Channel.ConnectDirect(launch.Host, launch.Port))
         return state.LinkFailure(error, state.Channel.LastError());
@@ -487,7 +487,9 @@ bool LocalReplicationClient::Receive(ClientHostStatus& status, std::string& erro
         }
         if (!state.Connection || event.Peer != state.Connection)
             return Failure(error, "Unexpected replication sender");
-        if (state.Current == Stage::Confirming && std::ranges::equal(event.Data, BytesOf(Admission))) {
+        if (state.Current == Stage::Snapshot && std::ranges::equal(event.Data, BytesOf(Admission::Mismatch)))
+            return state.LinkFailure(error, "PHYSICS_BACKEND_MISMATCH: client and server require the same physics backend");
+        if (state.Current == Stage::Confirming && std::ranges::equal(event.Data, BytesOf(Admission::Ready))) {
             state.Current = Stage::Active;
             continue;
         }

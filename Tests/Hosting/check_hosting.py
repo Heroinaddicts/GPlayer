@@ -104,6 +104,8 @@ def invalid_packages(server, port):
             ("Player.json", "Headless", False, "SERVER_PROFILE_REQUIRED"),
             ("Player.json", "Headless", None, "INVALID_PLAYER_MANIFEST"),
             ("Player.json", "GameLogic", False, "SERVER_PROFILE_REQUIRED"),
+            ("ProjectSettings.json", "PhysicsBackend", None, "INVALID_PROJECT_SETTINGS"),
+            ("ProjectSettings.json", "PhysicsBackend", "physx", "INVALID_PROJECT_SETTINGS"),
         ):
             path = root / "Game" / file
             before = path.read_bytes()
@@ -113,12 +115,16 @@ def invalid_packages(server, port):
             else:
                 config[field] = value
             path.write_text(json.dumps(config), encoding="utf-8")
-            child = launch(server, port, exe=root / Path(EXE).name)
+            options = ["--physics-backend=Jolt"] if field == "PhysicsBackend" else []
+            child = launch(server, port, exe=root / Path(EXE).name, options=options)
             try:
                 assert receive(server, "failed", 1, "stop")["code"] == expected
             finally:
-                finish(child, 1)
+                output = finish(child, 1)
                 path.write_bytes(before)
+            if field == "PhysicsBackend":
+                assert "Game/ProjectSettings.json:" in output and "PhysicsBackend" in output, output
+                assert "Opened headless world" not in output, output
         library = root / LOGIC
         library.unlink()
         for code in ("GAME_LOGIC_LOAD_FAILED", "SERVER_HOST_ABI"):
@@ -345,8 +351,14 @@ if __name__ == "__main__":
                 ARGS + ["--direct-ipv4=0.0.0.0", address]):
         result = subprocess.run([*RUNNER, *bad], input=b"", capture_output=True, timeout=4, creationflags=NO_WINDOW)
         assert result.returncode == 1 and b"requires --hosted" in result.stderr
-    for bind in (address, "--direct-ipv4=0.0.0.0"):
-        valid = subprocess.run([*RUNNER, *ARGS, bind], input=b"{}", capture_output=True, timeout=4, creationflags=NO_WINDOW)
+    for flags in [["--physics-backend"], ["--physics-backend="], ["--physics-backend=invalid_backend"],
+                  ["--physics-backend", "Jolt", "--physics-backend=PhysX"]]:
+        bad = subprocess.run([*RUNNER, *ARGS, *flags], input=b"{}", capture_output=True, timeout=4, creationflags=NO_WINDOW)
+        assert bad.returncode == 1 and b"--physics-backend" in bad.stderr, bad
+        assert b"invalid_backend" not in bad.stderr + bad.stdout
+    for flags in [[address], ["--direct-ipv4=0.0.0.0"], [address, "--physics-backend", "Jolt"],
+                  ["--physics-backend=PhysX", address]]:
+        valid = subprocess.run([*RUNNER, *ARGS, *flags], input=b"{}", capture_output=True, timeout=4, creationflags=NO_WINDOW)
         assert valid.returncode == 1 and b"launch or control authorization failed" in valid.stderr, valid
     if sys.platform == "win32":
         timing = f"--frame-timing={Path(EXE).resolve().parent / '测试 frame'}"

@@ -4,6 +4,8 @@
 
 ## 启动与状态
 
+使用 Runtime ABI 8、脚本 ABI 19 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置复制的 `GS.REPL.2` 握手。
+
 Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)使用 ABI 1，[客户端入口](../../Api/GameSproutHost/ClientHostApi.h)使用 ABI 2。两者都在 `GameSproutHost` 命名空间中。包含 `<GameSproutHost/ServerHostApi.h>` 和 `<GameSproutHost/ClientHostApi.h>`，用同一版 SDK 重建 GameLogic 和 Player。独立 CMake 项目可引入 [HostApi.cmake](../../HostApi.cmake) 并链接 `GameSproutHost::Api`。
 
 普通 Player 启动无需提供这两个入口。多人客户端从 GameLogic 获取 `GetGameSproutClientHost`，检查版本及三个回调。加载场景并完成 `BeginExecution` 后调用一次 `Start`。传入 `127.0.0.1`、分配的 UDP 端口、`udp`、同一个实例 ID 和各自从 1 起的编号。实例 ID 限 1 至 96 个 ASCII 字母、数字、下划线、点或连字符。启动字符串只在本次调用内有效。

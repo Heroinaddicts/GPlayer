@@ -1,5 +1,6 @@
 #include "PlayerInput.h"
 #include "PlayerPackage.h"
+#include "PhysicsLaunch.h"
 #include "FramePacing.h"
 #include "../Tools/FrameTiming.h"
 #include "PlatformInput/SdlInputDevices.h"
@@ -16,10 +17,10 @@
 #include <chrono>
 #include <csignal>
 #include <iostream>
+#include <optional>
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
 #include "Client/LocalMultiplayer.h"
 #include "Client/MultiplayerHud.h"
-#include <optional>
 #if defined(_WIN32)
 #include "Platforms/Windows/WindowPower.h"
 #include "Client/WindowsArguments.h"
@@ -143,6 +144,7 @@ struct PlayerSession {
 
 struct LaunchOptions {
     bool Headless = false;
+    std::optional<GRuntime::PhysicsBackend> Physics;
     unsigned Frames = 0;
     GPlayer::FramePolicy Pacing;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
@@ -162,7 +164,9 @@ bool ParseLaunchOptions(int argc, char** argv, LaunchOptions& options, std::stri
 #if defined(_WIN32)
         if (argument.starts_with("--frame-timing=")) continue;
 #endif
-        if (argument == "--headless" && !options.Headless) options.Headless = true;
+        if (GPlayer::IsPhysicsOption(argument)) {
+            if (!GPlayer::ParsePhysicsOption(index, argc, argv, options.Physics, error)) return false;
+        } else if (argument == "--headless" && !options.Headless) options.Headless = true;
         else if (argument.starts_with("--frames=") && !options.Frames) {
             const auto number = argument.substr(9);
             const auto result = std::from_chars(number.data(), number.data() + number.size(), options.Frames);
@@ -368,7 +372,8 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
 #endif
     if (!player.Runtime->SetScriptExecutionDomain(domain, error)) return false;
     player.Runtime->SetResourceProvider(&player.Package);
-    if (!player.Package.LoadProjectSettings(*player.Runtime, error) || !player.LoadGameLogic(binary, error)) return false;
+    if (!player.Package.LoadProjectSettings(*player.Runtime, error, options.Physics) ||
+        !player.LoadGameLogic(binary, error)) return false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     if (options.Client.Enabled && !player.Multiplayer.Resolve(player.GameLogic, options.Client.Launch, error))
         return false;

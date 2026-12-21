@@ -2,12 +2,14 @@
 
 #include "PreparedResourceProvider.h"
 #include "SceneDocument.h"
+#include <optional>
 
 namespace GPlayer {
 class Package final : public PreparedResources::ResourceProvider {
 public:
     bool Open(const std::filesystem::path& directory, std::string& error);
-    bool LoadProjectSettings(GRuntime::IGRuntime&, std::string& error) const;
+    bool LoadProjectSettings(GRuntime::IGRuntime&, std::string& error,
+        std::optional<GRuntime::PhysicsBackend> backend = {}) const;
     bool LoadFirstScene(GRuntime::IGRuntime&, GRuntime::IScene*&, std::string& error);
     GRuntime::ResourceReference FirstSceneReference() const {
         if (_Scenes.empty()) return {};

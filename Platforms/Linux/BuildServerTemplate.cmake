@@ -81,20 +81,36 @@ find_program(cxx NAMES ${prefix}g++-13 ${prefix}g++ REQUIRED)
 find_program(strip NAMES ${prefix}strip REQUIRED)
 find_program(readelf NAMES ${prefix}readelf REQUIRED)
 list(APPEND options "-DCMAKE_CXX_COMPILER=${cxx}")
-if(FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT)
-    cmake_path(ABSOLUTE_PATH FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT NORMALIZE)
-    if(NOT EXISTS "${FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT}/Build/CMakeLists.txt")
-        message(FATAL_ERROR "Expected the Jolt source tree containing Build/CMakeLists.txt")
-    endif()
-    set(jolt "-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT=${FETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT}")
+option(GPHYSICS_ENABLE_JOLT "Include Jolt in the server Runtime" ON)
+option(GPHYSICS_ENABLE_PHYSX "Include PhysX CPU in the server Runtime" ON)
+if(NOT GPHYSICS_ENABLE_JOLT AND NOT GPHYSICS_ENABLE_PHYSX)
+    message(FATAL_ERROR "Enable at least one physics backend for the server Runtime")
 endif()
+# This script is invoked afresh, but Runtime has a persistent CMake cache.
+# Pass both defaults explicitly and clear overrides absent from this invocation.
+set(JOLT_marker Build/CMakeLists.txt)
+set(PHYSX_marker physx/include/foundation/PxPhysicsVersion.h)
+foreach(backend IN ITEMS JOLT PHYSX)
+    set(enabled GPHYSICS_ENABLE_${backend})
+    set(override FETCHCONTENT_SOURCE_DIR_GAMESPROUT_${backend})
+    list(APPEND physics_options "-D${enabled}:BOOL=${${enabled}}")
+    if(${enabled} AND ${override})
+        cmake_path(ABSOLUTE_PATH ${override} NORMALIZE)
+        if(NOT EXISTS "${${override}}/${${backend}_marker}")
+            message(FATAL_ERROR "Expected ${override} to contain ${${backend}_marker}")
+        endif()
+        list(APPEND physics_options "-D${override}:PATH=${${override}}")
+    else()
+        list(APPEND physics_options "-U${override}")
+    endif()
+endforeach()
 
 set(runtime "${BUILD_DIRECTORY}/Runtime")
 set(server "${BUILD_DIRECTORY}/Server")
 set(sdk "${runtime}/sdk")
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${source}/GRuntime" -B "${runtime}"
     ${options} "-DGAMESPROUT_SDK_DIRECTORY=${sdk}"
-    "-DGRUNTIME_OUTPUT_DIRECTORY=${sdk}" ${jolt}
+    "-DGRUNTIME_OUTPUT_DIRECTORY=${sdk}" ${physics_options}
     COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${runtime}" --target GRuntime
     COMMAND_ERROR_IS_FATAL ANY)
