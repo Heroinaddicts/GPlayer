@@ -101,6 +101,7 @@ struct PlayerSession {
 #else
         if (GameLogic) ::dlclose(GameLogic);
 #endif
+        WindowInput.SetWindow(nullptr);
         if (Window) SDL_DestroyWindow(Window);
         SDL_Quit();
     }
@@ -403,6 +404,10 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
             return false;
         }
         player.WindowInput.SetWindow(player.Window);
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        if (options.Client.Enabled)
+            player.WindowInput.EnableMultiplayerEscape([&player] { player.Multiplayer.CancelInput(); });
+#endif
         player.InputDevices.Initialize();
         player.Runtime->SetInputOutputHandler(GRuntime::InputOutputTarget::Window, &GPlayer::PlayerInput::Output,
             &player.WindowInput);
@@ -473,11 +478,7 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
 #endif
                 backgrounded = true;
             }
-            if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
-                backgrounded = false;
-                if (player.Window && (SDL_GetWindowFlags(player.Window) & SDL_WINDOW_INPUT_FOCUS))
-                    player.Runtime->SubmitInputEvent({GRuntime::InputEventType::FocusGained});
-            }
+            if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) backgrounded = false;
             if (player.Window) {
                 if (IsViewportChange(event, player.Window)) RefreshInputViewport(player, FindActiveScene(player, startupSceneID));
                 if (!player.InputDevices.HandleEvent(*player.Runtime, event)) player.WindowInput.HandleEvent(*player.Runtime, event);
@@ -501,7 +502,7 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
             if (!visible) player.Multiplayer.CancelInput();
 #endif
         }
-        const bool focused = visible && player.Runtime->GetInputState().Focused;
+        const bool focused = visible && player.WindowInput.WindowFocused(*player.Runtime);
         const auto plan = player.Window ? player.Pacing.Decide(focused, hidden, backgrounded, player.RefreshHz) :
             GPlayer::FramePlan{!backgrounded, false, 60};
 #if defined(_WIN32) && defined(GPLAYER_LOCAL_MULTIPLAYER)

@@ -30,6 +30,8 @@ bool ConfigureDisplay(GRuntime::IGRuntime* runtime) {
 ## 行为与测量
 
 - 窗口失焦释放按键、鼠标、手柄输入并取消待发移动。恢复焦点的窗口事件先于游戏帧调度处理。暂停期间仍处理退出和游戏连接。
+- 带窗口的 `--multiplayer` 客户端中，项目已锁定或限制鼠标且 SDL 仍在捕获时，按一次 Esc 会显示并释放鼠标，清空游戏输入并取消待发操作。窗口仍在前台就继续按前台帧率运行。单机、无头和未捕获鼠标的情况保留原有 Esc 行为，单纯隐藏光标不算捕获。
+- 手动释放后，切回窗口、重新显示或恢复应用均不会自动恢复游戏输入。用鼠标点击该游戏窗口即可恢复输入焦点。用于恢复的按下和松开都由宿主接收，避免触发攻击。项目仍按自己的条件决定何时重新锁定鼠标。
 - 隐藏、最小化时跳过渲染，按后台运行设置决定是否继续模拟。操作系统发出的应用挂起事件优先于普通窗口设置。
 - Player 按自身 SDL 窗口的隐藏和最小化标志判断可见性。重新显示窗口后，只有实际获得键盘焦点时才恢复输入。
 - Windows 编辑器多人调试显式给定四项设置，且开启后台继续运行时，后台选择跟随前台或手动填写与前台相同的数值（例如 60 和 60），所有可见且运行中的客户端都会按 [Windows QoS](https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service) 申请高性能执行。切换焦点不改变进程执行策略。最小化、隐藏、挂起或退出时归还，恢复显示并继续运行时重新申请。Player 尊重已有的显式进程策略，只接管自己的执行速度标志，不修改进程优先级、系统电源方案或计时器分辨率。
@@ -40,7 +42,7 @@ bool ConfigureDisplay(GRuntime::IGRuntime* runtime) {
 
 ## 回归检查
 
-在独立配置的 [Tests](Tests/CMakeLists.txt) 下运行 `Player.FramePacing`，覆盖参数、覆盖规则、呈现回退、低帧率调度和错过截止时间。Windows 或 macOS 的 Player 独立构建加入 `-DGAMESPROUT_TEST_FRAME_PACING=ON`，构建 `PlayerWindowChecks` 并运行 `Player.WindowFocus`。后者使用 SDL dummy 视频驱动、真实 Runtime 与独立脚本模块，检查焦点事件、按键释放、脚本设置权限和 HUD 统计，无需桌面焦点。
+在独立配置的 [Tests](Tests/CMakeLists.txt) 下运行 `Player.FramePacing`，覆盖参数、覆盖规则、呈现回退、低帧率调度和错过截止时间。Windows 或 macOS 的 Player 独立构建加入 `-DGAMESPROUT_TEST_FRAME_PACING=ON`，构建 `PlayerWindowChecks` 并运行 `Player.WindowFocus`。后者使用 SDL dummy 视频驱动、真实 Runtime 与独立脚本模块，检查焦点事件、按键释放、脚本设置权限和 HUD 统计，无需桌面焦点。多人用例覆盖 Esc 释放、前后台调度、点击恢复、同一轮事件中的取消与恢复，以及关闭窗口时还原 SDL 设置。
 
 ### Windows 多窗口验收记录
 

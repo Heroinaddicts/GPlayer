@@ -99,15 +99,61 @@ bool RectValue(float value) {
 }
 }
 
-void PlayerInput::OnVisibilityChanged(IGRuntime& runtime, bool visible) {
-    if (!visible) {
+void PlayerInput::SetWindow(SDL_Window* window) {
+    if (window == _Window) return;
+    EndRelease();
+    _CancelInput = {};
+    _ResumeButton.reset();
+    _PenAxes.clear();
+    _Warp.reset();
+    _Window = window;
+    _WindowId = window ? SDL_GetWindowID(window) : 0;
+}
+
+bool PlayerInput::Focus(IGRuntime& runtime, bool focused, Uint64 timestamp) {
+    if (!focused) {
         _PenAxes.clear();
         _Warp.reset();
-        runtime.SubmitInputEvent({InputEventType::FocusLost});
-        return;
+        _ResumeButton.reset();
     }
-    if (SDL_GetWindowFlags(_Window) & SDL_WINDOW_INPUT_FOCUS)
-        runtime.SubmitInputEvent({InputEventType::FocusGained});
+    if (_Release != Release::None) {
+        _Release = focused ? Release::Foreground : Release::Background;
+        if (focused) return true;
+    }
+    RuntimeInputEvent event{focused ? InputEventType::FocusGained : InputEventType::FocusLost};
+    event.Timestamp = timestamp;
+    return runtime.SubmitInputEvent(event);
+}
+
+void PlayerInput::OnVisibilityChanged(IGRuntime& runtime, bool visible) {
+    if (!visible || (SDL_GetWindowFlags(_Window) & SDL_WINDOW_INPUT_FOCUS)) Focus(runtime, visible);
+}
+
+bool PlayerInput::ReleaseCapture(IGRuntime& runtime, Uint64 timestamp) {
+    const auto& state = runtime.GetInputState();
+    if (!_CancelInput || !state.Focused) return false;
+    const bool locked = state.CursorMode == InputCursorMode::Locked && SDL_GetWindowRelativeMouseMode(_Window);
+    const bool confined = state.CursorMode == InputCursorMode::Confined && SDL_GetWindowMouseGrab(_Window);
+    if ((!locked && !confined) || !Focus(runtime, false, timestamp)) return false;
+    _Release = Release::Foreground;
+    _CancelInput();
+    // SDL normally discards the click that brings an inactive window forward.
+    // Accept it only while the Player is waiting to resume, then consume it here.
+    if (!SDL_GetHintBoolean(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, false)) {
+        if (const char* hint = SDL_GetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH)) _OldClickThrough = hint;
+        _ChangedClickThrough = SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, "1");
+    }
+    return true;
+}
+
+void PlayerInput::EndRelease() {
+    _Release = Release::None;
+    if (_ChangedClickThrough) {
+        if (_OldClickThrough) SDL_SetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, _OldClickThrough->c_str());
+        else SDL_ResetHint(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH);
+    }
+    _OldClickThrough.reset();
+    _ChangedClickThrough = false;
 }
 
 bool PlayerInput::HandleEvent(IGRuntime& runtime, const SDL_Event& event) {
@@ -120,18 +166,13 @@ bool PlayerInput::HandleEvent(IGRuntime& runtime, const SDL_Event& event) {
     case SDL_EVENT_WINDOW_MINIMIZED:
     case SDL_EVENT_WINDOW_HIDDEN:
         if (event.window.windowID != _WindowId) return false;
-        input.Type = event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ? InputEventType::FocusGained : InputEventType::FocusLost;
-        if (input.Type == InputEventType::FocusLost) {
-            _PenAxes.clear();
-            _Warp.reset();
-        }
-        break;
+        return Focus(runtime, event.type == SDL_EVENT_WINDOW_FOCUS_GAINED, input.Timestamp);
     case SDL_EVENT_WILL_ENTER_BACKGROUND:
     case SDL_EVENT_DID_ENTER_BACKGROUND:
-        _PenAxes.clear();
-        _Warp.reset();
-        input.Type = InputEventType::FocusLost;
-        break;
+        return Focus(runtime, false, input.Timestamp);
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        OnVisibilityChanged(runtime, true);
+        return true;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
         if (!MatchWindow(event.key.windowID)) return false;
@@ -141,6 +182,8 @@ bool PlayerInput::HandleEvent(IGRuntime& runtime, const SDL_Event& event) {
         input.Key = TranslateKey(event.key.scancode != SDL_SCANCODE_UNKNOWN ? event.key.scancode :
             SDL_GetScancodeFromKey(event.key.key, nullptr));
         if (input.Key == InputKey::None) return false;
+        if (input.Type == InputEventType::KeyDown && input.Key == InputKey::Escape &&
+            ReleaseCapture(runtime, input.Timestamp)) return true;
         break;
     case SDL_EVENT_MOUSE_MOTION:
         if (!MatchWindow(event.motion.windowID) || !IsRealMouse(event.motion.which)) return false;
@@ -160,10 +203,24 @@ bool PlayerInput::HandleEvent(IGRuntime& runtime, const SDL_Event& event) {
         }
         break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-    case SDL_EVENT_MOUSE_BUTTON_UP:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
         if (!MatchWindow(event.button.windowID) || !IsRealMouse(event.button.which)) return false;
         input.Button = TranslateButton(event.button.button);
         if (input.Button == InputMouseButton::Count) return false;
+        const auto click = std::pair{event.button.which, event.button.button};
+        if (_ResumeButton == click) {
+            _ResumeButton.reset();
+            if (event.type == SDL_EVENT_MOUSE_BUTTON_UP) return true;
+        }
+        if (_Release != Release::None) {
+            if (_Release != Release::Foreground || event.type != SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                event.button.windowID != _WindowId || WindowHidden() ||
+                !(SDL_GetWindowFlags(_Window) & SDL_WINDOW_INPUT_FOCUS)) return true;
+            if (!runtime.SubmitInputEvent({InputEventType::FocusGained})) return false;
+            EndRelease();
+            _ResumeButton = click;
+            return true;
+        }
         input.DeviceId = event.button.which;
         if (!SDL_GetWindowRelativeMouseMode(_Window)) {
             input.Type = InputEventType::MouseMove;
@@ -173,6 +230,7 @@ bool PlayerInput::HandleEvent(IGRuntime& runtime, const SDL_Event& event) {
         }
         input.Type = event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? InputEventType::MouseButtonDown : InputEventType::MouseButtonUp;
         break;
+    }
     case SDL_EVENT_MOUSE_WHEEL: {
         if (!MatchWindow(event.wheel.windowID) || !IsRealMouse(event.wheel.which)) return false;
         input.Type = InputEventType::MouseWheel;
