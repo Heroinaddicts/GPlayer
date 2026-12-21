@@ -1,0 +1,622 @@
+#include "PlayerInput.h"
+#include "PlayerPackage.h"
+#include "FramePacing.h"
+#include "../Tools/FrameTiming.h"
+#include "PlatformInput/SdlInputDevices.h"
+#include "GRuntimeExport.h"
+#include "RuntimeRenderApi.h"
+#include "PackagedGameLogic.h"
+#include <SDL3/SDL_platform_defines.h>
+#if !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_ANDROID) && !defined(GPLAYER_HARMONYOS)
+#define SDL_MAIN_HANDLED
+#endif
+#include <SDL3/SDL_main.h>
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <csignal>
+#include <iostream>
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+#include "Client/LocalMultiplayer.h"
+#include "Client/MultiplayerHud.h"
+#include <optional>
+#if defined(_WIN32)
+#include "Platforms/Windows/WindowPower.h"
+#include "Client/WindowsArguments.h"
+#endif
+#endif
+#if defined(SDL_PLATFORM_MACOS)
+#include "Platforms/macOS/GameLogic.h"
+#elif !defined(_WIN32)
+#include <dlfcn.h>
+#endif
+
+#if defined(SDL_PLATFORM_ANDROID) || defined(GPLAYER_HARMONYOS)
+namespace GPlayer {
+bool MobilePaths(std::filesystem::path& binary, std::filesystem::path& directory, std::string& error);
+}
+#endif
+
+namespace {
+using GRuntime::IGRuntime;
+using GRuntime::InputViewportOrientation;
+using GRuntime::IScene;
+volatile std::sig_atomic_t Interrupted = 0;
+void OnSignal(int) { Interrupted = 1; }
+
+class PlayerLog final : public GRuntime::IRuntimeLogListener {
+public:
+    void OnRuntimeLog(const GRuntime::RuntimeLogRecord& record) override {
+        constexpr const char* levels[]{"Debug", "Trace", "Warning", "Error"};
+        const auto level = static_cast<unsigned>(record.Level);
+        std::cerr << (level < 4 ? levels[level] : "Log") << ' ';
+        if (!record.File.empty()) std::cerr << record.File << ':' << record.Line << ' ';
+        std::cerr << record.Message << '\n';
+    }
+};
+
+// Owns host objects in shutdown order. Runtime may invoke script Release while
+// destroying the live scene, so GameLogic stays mapped until Runtime is gone.
+struct PlayerSession {
+    PlayerLog Log;
+    GPlayer::Package Package;
+    IGRuntime* Runtime = nullptr;
+    GRuntime::IRuntimeViewport* Viewport = nullptr;
+    GPlayer::FramePolicy Pacing;
+    GRuntime::IRuntimeServiceRegistry* Services = nullptr;
+    SDL_Window* Window = nullptr;
+    GPlayer::PlayerInput WindowInput;
+    GameSproutPlatform::SdlInputDevices InputDevices;
+    GRuntime::RuntimeInputViewportMetrics InputViewport;
+    float RefreshHz = 0;
+    std::uint64_t InputViewportSceneID = 0;
+    void* GameLogic = nullptr;
+    std::string RenderDiagnostic;
+    bool Executing = false;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    GPlayer::LocalMultiplayer Multiplayer;
+    std::optional<GPlayer::MultiplayerHud> Hud;
+    float HudScale = 1.f;
+#endif
+
+    ~PlayerSession() {
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        Multiplayer.Stop(Runtime);
+#endif
+        if (Runtime && Executing) {
+            std::string error;
+            if (!Runtime->EndExecution(error)) std::cerr << "Cannot stop gameplay: " << error << '\n';
+        }
+        if (Services) Services->UnregisterRuntimeService(Pacing.ServiceName, &Pacing);
+        if (Runtime && Window) {
+            Runtime->SetInputOutputHandler(GRuntime::InputOutputTarget::Window, nullptr, nullptr);
+            Runtime->SetInputOutputHandler(GRuntime::InputOutputTarget::Device, nullptr, nullptr);
+        }
+        InputDevices.Shutdown();
+        delete Viewport;
+        if (Runtime) Runtime->UnregisterLogListener(&Log);
+        delete Runtime;
+#if defined(_WIN32)
+        if (GameLogic) ::FreeLibrary(reinterpret_cast<HMODULE>(GameLogic));
+#else
+        if (GameLogic) ::dlclose(GameLogic);
+#endif
+        if (Window) SDL_DestroyWindow(Window);
+        SDL_Quit();
+    }
+
+    bool LoadGameLogic(const std::filesystem::path& directory, std::string& error) {
+        if (!Package.HasGameLogic()) return true;
+#if defined(_WIN32)
+        const auto path = directory / "GameLogic.dll";
+        const auto library = ::LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        GameLogic = reinterpret_cast<void*>(library);
+        const auto get = library ? reinterpret_cast<GRuntime::fGetScriptModule>(
+            ::GetProcAddress(library, GRuntime::ScriptModuleEntryName)) : nullptr;
+        if (!library) { error = "Cannot load packaged GameLogic"; return false; }
+#else
+#if defined(SDL_PLATFORM_IOS)
+        const auto path = directory / "Frameworks/GameLogic.framework/GameLogic";
+#elif defined(SDL_PLATFORM_MACOS)
+        const auto path = directory / "libGameLogic.dylib";
+#else
+        const auto path = directory / "libGameLogic.so";
+#endif
+#if defined(SDL_PLATFORM_MACOS)
+        GameLogic = GPlayer::OpenMacGameLogic(path.c_str());
+#else
+        GameLogic = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+        if (!GameLogic) {
+            const char* detail = ::dlerror();
+            error = "Cannot load packaged GameLogic";
+            if (detail) error += std::string(": ") + detail;
+            return false;
+        }
+        const auto get = reinterpret_cast<GRuntime::fGetScriptModule>(
+            ::dlsym(GameLogic, GRuntime::ScriptModuleEntryName));
+#endif
+        return GPlayer::RegisterPackagedGameLogic(*Runtime, get, error);
+    }
+};
+
+struct LaunchOptions {
+    bool Headless = false;
+    unsigned Frames = 0;
+    GPlayer::FramePolicy Pacing;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    GPlayer::LocalClientOptions Client;
+#endif
+};
+
+bool ParseLaunchOptions(int argc, char** argv, LaunchOptions& options, std::string& error) {
+#if defined(_WIN32)
+    if (!GameSproutFrameTiming::Prefix()) {
+        error = "Expected a single --frame-timing=<absolute file prefix>";
+        return false;
+    }
+#endif
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view argument(argv[index]);
+#if defined(_WIN32)
+        if (argument.starts_with("--frame-timing=")) continue;
+#endif
+        if (argument == "--headless" && !options.Headless) options.Headless = true;
+        else if (argument.starts_with("--frames=") && !options.Frames) {
+            const auto number = argument.substr(9);
+            const auto result = std::from_chars(number.data(), number.data() + number.size(), options.Frames);
+            if (result.ec != std::errc{} || result.ptr != number.data() + number.size() || !options.Frames) {
+                error = "Expected a positive frame count in --frames";
+                return false;
+            }
+        } else {
+            const auto equal = argument.find('=');
+            const auto value = equal != std::string_view::npos ? argument.substr(equal + 1) :
+                (index + 1 < argc ? std::string_view(argv[index + 1]) : std::string_view{});
+            if (options.Pacing.Parse(argument.substr(0, equal), value, error)) {
+                if (equal == std::string_view::npos) ++index;
+                continue;
+            }
+            if (!error.empty()) return false;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+            if (!options.Client.Parse(argument, error)) return false;
+#else
+            error = "Unknown Player argument: " + std::string(argument);
+            return false;
+#endif
+        }
+    }
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    return options.Client.Validate(options.Headless, error);
+#else
+    return true;
+#endif
+}
+
+InputViewportOrientation GetInputOrientation(SDL_DisplayID display) {
+    if (!display) return InputViewportOrientation::Unknown;
+    switch (SDL_GetCurrentDisplayOrientation(display)) {
+    case SDL_ORIENTATION_LANDSCAPE: return InputViewportOrientation::Landscape;
+    case SDL_ORIENTATION_LANDSCAPE_FLIPPED: return InputViewportOrientation::LandscapeFlipped;
+    case SDL_ORIENTATION_PORTRAIT: return InputViewportOrientation::Portrait;
+    case SDL_ORIENTATION_PORTRAIT_FLIPPED: return InputViewportOrientation::PortraitFlipped;
+    default: return InputViewportOrientation::Unknown;
+    }
+}
+
+bool IsViewportChange(const SDL_Event& event, SDL_Window* window) {
+    switch (event.type) {
+    case SDL_EVENT_WINDOW_RESIZED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+    case SDL_EVENT_WINDOW_METAL_VIEW_RESIZED:
+    case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+    case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED:
+    case SDL_EVENT_WINDOW_ENTER_FULLSCREEN:
+    case SDL_EVENT_WINDOW_LEAVE_FULLSCREEN:
+    case SDL_EVENT_WINDOW_SHOWN:
+    case SDL_EVENT_WINDOW_RESTORED:
+        return event.window.windowID == SDL_GetWindowID(window);
+    case SDL_EVENT_DISPLAY_ORIENTATION:
+    case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+    case SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED:
+        return event.display.displayID == SDL_GetDisplayForWindow(window);
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void PublishInputViewport(PlayerSession& player, IScene* scene) {
+    player.InputViewportSceneID = scene ? scene->GetInstanceID() : 0;
+    player.Runtime->SetInputViewportMetrics(scene, player.InputViewport);
+}
+
+void RefreshInputViewport(PlayerSession& player, IScene* scene) {
+    const auto display = SDL_GetDisplayForWindow(player.Window);
+    const auto* mode = display ? SDL_GetCurrentDisplayMode(display) : nullptr;
+    player.RefreshHz = mode ? mode->refresh_rate : 0.f;
+    int logicalWidth = 0, logicalHeight = 0, pixelWidth = 0, pixelHeight = 0;
+    if (SDL_GetWindowSize(player.Window, &logicalWidth, &logicalHeight) && logicalWidth > 0 && logicalHeight > 0 &&
+        SDL_GetWindowSizeInPixels(player.Window, &pixelWidth, &pixelHeight) && pixelWidth > 0 && pixelHeight > 0) {
+        auto& metrics = player.InputViewport;
+        metrics.ContentRect.Size = {float(logicalWidth), float(logicalHeight)};
+        metrics.RenderSize = {float(pixelWidth), float(pixelHeight)};
+        metrics.PixelRatio = float(pixelWidth) / float(logicalWidth);
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        if (player.Hud) player.HudScale = SDL_GetWindowDisplayScale(player.Window);
+#endif
+        metrics.Orientation = GetInputOrientation(display);
+        metrics.SafeArea = {};
+#if !defined(GPLAYER_HARMONYOS)
+        SDL_Rect bounds{0, 0, logicalWidth, logicalHeight}, safeArea{}, intersection{};
+        if (SDL_GetWindowSafeArea(player.Window, &safeArea) && SDL_GetRectIntersection(&bounds, &safeArea, &intersection))
+            metrics.SafeArea = {{float(intersection.x), float(intersection.y)}, {float(intersection.w), float(intersection.h)}};
+#endif
+        // SDL supplies pixel density separately. It does not report physical display DPI.
+    }
+    PublishInputViewport(player, scene);
+}
+
+IScene* FindActiveScene(const PlayerSession& player, std::uint64_t startupSceneID) {
+    auto* startupRoot = player.Runtime->QueryGameObject(startupSceneID);
+    return startupRoot ? startupRoot->GetScene() : player.Runtime->GetScene(0);
+}
+
+void BindInputScene(PlayerSession& player, IScene* scene) {
+    if (player.InputViewportSceneID != (scene ? scene->GetInstanceID() : 0)) PublishInputViewport(player, scene);
+}
+
+bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool& presented, std::string& error) {
+    GRuntime::RenderView view;
+    view.Scene = scene;
+    view.DrawGrid = false;
+    view.DrawScene = false;
+    view.DrawUI = scene != nullptr;
+    view.WaitForSurface = true;
+    view.EnableTexturePrefetch = true;
+    if (auto* camera = scene ? scene->GetMainCamera() : nullptr; camera && camera->GetGameObject()->IsActiveInHierarchy() &&
+        camera->GetPresentationViewMatrix(view.Camera.View)) {
+        view.DrawScene = true;
+        view.Camera.Projection = camera->GetSettings();
+        view.Camera.Position = camera->GetGameObject()->GetTransform()->GetPresentationWorldMatrix().Translation();
+    }
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    if (player.Hud) {
+        // Desktop UI scaling can differ from the window pixel density. Input
+        // coordinates must still use the original viewport metrics.
+        auto metrics = player.InputViewport;
+        metrics.PixelRatio = std::max(metrics.PixelRatio, player.HudScale);
+        view.UIScreenDebugDraw = player.Hud->Draw(metrics, player.Multiplayer.RoundTripMilliseconds());
+    }
+#endif
+    if (!player.Viewport->Render(view)) {
+        error = player.Viewport->GetLastError();
+        return false;
+    }
+    const auto& diagnostic = player.Viewport->GetLastError();
+    if (diagnostic != player.RenderDiagnostic) {
+        player.RenderDiagnostic = diagnostic;
+        if (!diagnostic.empty()) std::cerr << "Player rendering: " << diagnostic << '\n';
+    }
+    const auto& stats = player.Viewport->GetStatistics();
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    if (player.Hud) {
+        if (stats.Width && stats.Height) player.Hud->Presented(std::chrono::steady_clock::now());
+        else player.Hud->Reset();
+    }
+#endif
+    if (stats.Width && stats.Height) {
+        if (!presented) std::cout << "Presented first frame: " << stats.Width << 'x' << stats.Height
+            << " (" << stats.DrawCalls << " draws)" << std::endl;
+        presented = true;
+        const GRuntime::Vector2 renderedSize{float(stats.Width), float(stats.Height)};
+        if (player.InputViewport.RenderSize.X != renderedSize.X || player.InputViewport.RenderSize.Y != renderedSize.Y) {
+            player.InputViewport.RenderSize = renderedSize;
+            PublishInputViewport(player, scene);
+        }
+    }
+    return true;
+}
+
+bool RunPlayer(int argc, char** argv, std::string& error) {
+    LaunchOptions options;
+    if (!ParseLaunchOptions(argc, argv, options, error)) return false;
+
+    PlayerSession player;
+    std::filesystem::path binary, directory;
+#if defined(SDL_PLATFORM_ANDROID) || defined(GPLAYER_HARMONYOS)
+    if (!GPlayer::MobilePaths(binary, directory, error)) return false;
+#else
+    const char* base = SDL_GetBasePath();
+    if (!base) { error = SDL_GetError(); return false; }
+#if defined(SDL_PLATFORM_MACOS)
+    auto resources = std::filesystem::path(base).lexically_normal();
+    if (resources.filename().empty()) resources = resources.parent_path();
+    binary = resources.parent_path() / "MacOS";
+    directory = resources / "Game";
+#elif defined(_WIN32)
+    const std::string_view utf8Base(base);
+    binary = std::filesystem::path(std::u8string(utf8Base.begin(), utf8Base.end()));
+    directory = binary / "Game";
+#else
+    binary = std::filesystem::path(base);
+    directory = binary / "Game";
+#endif
+#endif
+    if (!player.Package.Open(directory, error)) return false;
+    const bool headless = options.Headless || player.Package.Headless();
+    if (!SDL_Init(headless ? SDL_INIT_EVENTS : SDL_INIT_VIDEO)) { error = SDL_GetError(); return false; }
+
+#if defined(GPLAYER_STATIC_RUNTIME)
+    player.Runtime = CreateGRuntime();
+#elif defined(_WIN32)
+    const auto utf8Binary = binary.u8string();
+    player.Runtime = Export(std::string(utf8Binary.begin(), utf8Binary.end()));
+#else
+    player.Runtime = Export(binary.string());
+#endif
+    if (!player.Runtime) { error = "Cannot load packaged GRuntime"; return false; }
+    player.Runtime->RegisterLogListener(&player.Log);
+    // Window creation is independent of the gameplay role. The host selects
+    // it before registering any modules or loading the first scene.
+    auto domain = GRuntime::ScriptExecutionDomain::Standalone;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    if (options.Client.Enabled) domain = GRuntime::ScriptExecutionDomain::Client;
+#endif
+    if (!player.Runtime->SetScriptExecutionDomain(domain, error)) return false;
+    player.Runtime->SetResourceProvider(&player.Package);
+    if (!player.Package.LoadProjectSettings(*player.Runtime, error) || !player.LoadGameLogic(binary, error)) return false;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    if (options.Client.Enabled && !player.Multiplayer.Resolve(player.GameLogic, options.Client.Launch, error))
+        return false;
+#endif
+
+    GRuntime::IScene* scene = nullptr;
+    if (!player.Package.LoadFirstScene(*player.Runtime, scene, error)) return false;
+    const auto startupSceneID = scene->GetInstanceID();
+    const auto startupSceneName = scene->GetName();
+    if (!headless) {
+        auto title = startupSceneName;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        if (options.Client.Enabled) {
+            title += " - Client " + std::to_string(options.Client.Launch.ClientIndex);
+            SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
+            player.Hud.emplace();
+            // Display the editor's target label independently of the route.
+            player.Hud->SetServerName(options.Client.ServerName);
+        }
+#endif
+        player.Window = SDL_CreateWindow(title.c_str(), 1280, 720, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+        if (!player.Window) { error = SDL_GetError(); return false; }
+        // Rendering and input share the Player's SDL window identity. Wrapping its
+        // NSView on macOS creates a second SDL window that can take keyboard focus.
+        const GRuntime::NativeWindow nativeWindow{
+            GRuntime::NativeWindowSystem::SDL, reinterpret_cast<std::uintptr_t>(player.Window)};
+        player.Viewport = player.Runtime->CreateViewport(nativeWindow, &player.Package, error);
+        if (!player.Viewport) return false;
+        player.Pacing = options.Pacing;
+        player.Services = dynamic_cast<GRuntime::IRuntimeServiceRegistry*>(player.Runtime);
+        if (!player.Services || !player.Services->RegisterRuntimeService(player.Pacing.ServiceName, &player.Pacing)) {
+            error = "Cannot register the windowed Player application service";
+            return false;
+        }
+        player.WindowInput.SetWindow(player.Window);
+        player.InputDevices.Initialize();
+        player.Runtime->SetInputOutputHandler(GRuntime::InputOutputTarget::Window, &GPlayer::PlayerInput::Output,
+            &player.WindowInput);
+        player.Runtime->SetInputOutputHandler(GRuntime::InputOutputTarget::Device, &GameSproutPlatform::SdlInputDevices::Output,
+            &player.InputDevices);
+        RefreshInputViewport(player, scene);
+    }
+    scene->SetSimulationEnabled(true);
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    if (options.Client.Enabled && !player.Multiplayer.Prepare(*player.Runtime, *scene,
+        player.Package.FirstSceneReference(), options.Client.Launch, error)) return false;
+#endif
+    if (!player.Runtime->BeginExecution(error)) return false;
+    player.Executing = true;
+    player.Runtime->SetInputEnabled(!headless);
+    if (player.Window && (SDL_GetWindowFlags(player.Window) & SDL_WINDOW_INPUT_FOCUS))
+        player.Runtime->SubmitInputEvent({GRuntime::InputEventType::FocusGained});
+    if (player.Window) player.InputDevices.BeginFrame(*player.Runtime);
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    if (options.Client.Enabled) {
+        if (player.Hud) player.Multiplayer.EnableLatencyMeasurement(true);
+        if (!player.Multiplayer.Start(*player.Runtime, options.Client.Launch, error)) return false;
+    } else
+#endif
+        std::cout << "Opened startup scene: " << startupSceneName << (headless ? " (headless)" : "") << std::endl;
+
+    using Clock = std::chrono::steady_clock;
+    constexpr double fixedSeconds = 1.0 / 60.0;
+    double accumulator = 0;
+    bool presented = false;
+    bool backgrounded = false;
+    bool windowVisible = player.Window != nullptr;
+    GPlayer::FrameSchedule schedule;
+    auto* control = dynamic_cast<GRuntime::IPresentationControl*>(player.Viewport);
+    auto presentation = GRuntime::PresentationMode::Unavailable;
+    int requestedVSync = -1;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+    bool measuring = player.Hud.has_value();
+#if defined(_WIN32)
+    GPlayer::ProcessPower power;
+    GPlayer::WindowPowerGuard powerGuard(power);
+    const auto setWindowPerformance = [&](bool requested) {
+        const auto change = powerGuard.Update(requested);
+        if (change == GPlayer::WindowPowerChange::None) return;
+        GAMESPROUT_FRAME_COUNT(Player, "player/high_qos", static_cast<unsigned>(change));
+        if (change == GPlayer::WindowPowerChange::Failed)
+            std::cerr << "Player: could not update process execution-speed policy\n";
+    };
+#endif
+#endif
+    auto previous = Clock::now();
+    unsigned frame = 0;
+    while (!Interrupted && (!options.Frames || frame < options.Frames)) {
+        GAMESPROUT_FRAME_SCOPE(Player, "player/frame");
+        const auto start = Clock::now();
+        if (player.Window) BindInputScene(player, FindActiveScene(player, startupSceneID));
+        SDL_Event event;
+        bool close = false;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        if (options.Client.Enabled && !player.Multiplayer.PollStop(close, error)) return false;
+#endif
+        while (SDL_PollEvent(&event)) {
+            if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_TERMINATING ||
+                event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) close = true;
+            if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND || event.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+                if (!backgrounded) player.Multiplayer.CancelInput();
+#endif
+                backgrounded = true;
+            }
+            if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+                backgrounded = false;
+                if (player.Window && (SDL_GetWindowFlags(player.Window) & SDL_WINDOW_INPUT_FOCUS))
+                    player.Runtime->SubmitInputEvent({GRuntime::InputEventType::FocusGained});
+            }
+            if (player.Window) {
+                if (IsViewportChange(event, player.Window)) RefreshInputViewport(player, FindActiveScene(player, startupSceneID));
+                if (!player.InputDevices.HandleEvent(*player.Runtime, event)) player.WindowInput.HandleEvent(*player.Runtime, event);
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+                // A suspended application or paused script cannot release its own input.
+                if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED ||
+                    event.type == SDL_EVENT_WINDOW_HIDDEN) && event.window.windowID == SDL_GetWindowID(player.Window))
+                    player.Multiplayer.CancelInput();
+#endif
+                if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+                    player.InputDevices.BeginFrame(*player.Runtime);
+            }
+        }
+        if (close) break;
+        const bool hidden = player.Window && player.WindowInput.WindowHidden();
+        const bool visible = player.Window && !hidden && !backgrounded;
+        if (player.Window && (visible != windowVisible || (!visible && player.Runtime->GetInputState().Focused))) {
+            windowVisible = visible;
+            player.WindowInput.OnVisibilityChanged(*player.Runtime, visible);
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+            if (!visible) player.Multiplayer.CancelInput();
+#endif
+        }
+        const bool focused = visible && player.Runtime->GetInputState().Focused;
+        const auto plan = player.Window ? player.Pacing.Decide(focused, hidden, backgrounded, player.RefreshHz) :
+            GPlayer::FramePlan{!backgrounded, false, 60};
+#if defined(_WIN32) && defined(GPLAYER_LOCAL_MULTIPLAYER)
+        setWindowPerformance(player.Pacing.RequestWindowPerformance(options.Client.Enabled, plan));
+#endif
+        const int vsync = player.Pacing.GetSettings().VSyncCount;
+        if (plan.Visible && requestedVSync != vsync) {
+            std::string diagnostic;
+            presentation = GPlayer::ChoosePresentation(control, vsync != 0, diagnostic);
+            if (presentation == GRuntime::PresentationMode::Unavailable) {
+                error = diagnostic.empty() ? "Window presentation is unavailable" : diagnostic;
+                return false;
+            }
+            if (!diagnostic.empty()) std::cerr << "Player presentation: " << diagnostic << '\n';
+            if (!vsync && presentation == GRuntime::PresentationMode::VSync)
+                std::cerr << "Player presentation: only VSync is available\n";
+            requestedVSync = vsync;
+        }
+        const bool render = schedule.Begin(start, plan.Fps) && plan.Visible;
+        GAMESPROUT_FRAME_COUNT(Player, "player/focus", focused);
+        GAMESPROUT_FRAME_COUNT(Player, "player/target_fps", plan.Fps);
+        GAMESPROUT_FRAME_COUNT(Player, "player/present_mode", static_cast<unsigned>(presentation));
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        if (player.Hud && measuring != plan.Visible) {
+            measuring = plan.Visible;
+            player.Hud->Reset();
+            player.Multiplayer.EnableLatencyMeasurement(measuring);
+        }
+        // Apply incoming state before the scripts that sample it, outside
+        // Runtime traversal. Background clients still process the game link.
+        if (player.Multiplayer.UsesReplication() && !player.Multiplayer.Receive(error)) return false;
+#endif
+        if (!plan.Advance) {
+            accumulator = 0;
+            previous = Clock::now();
+        } else {
+            GAMESPROUT_FRAME_SCOPE(Player, "player/update");
+            if (player.Window) player.InputDevices.BeginFrame(*player.Runtime);
+            const auto now = Clock::now();
+            const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
+            previous = now;
+            accumulator += elapsed;
+            const auto steps = static_cast<unsigned>(std::min(6.0, accumulator / fixedSeconds));
+            accumulator -= steps * fixedSeconds;
+            const auto interpolation = static_cast<float>(std::clamp(accumulator / fixedSeconds, 0.0, 1.0));
+            player.Runtime->AdvanceFrame(static_cast<float>(elapsed), steps, static_cast<float>(fixedSeconds), interpolation);
+            player.Runtime->CompleteInputFrame();
+        }
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        // Drain the frozen commands now, before rendering or swapchain waits.
+        if (player.Multiplayer.UsesReplication() && !player.Multiplayer.Send(error)) {
+            std::string cleanupError;
+            if (plan.Advance) player.Runtime->EndFrame(cleanupError);
+            return false;
+        }
+#endif
+        if (render) {
+            GAMESPROUT_FRAME_SCOPE(Player, "player/render");
+            auto* activeScene = FindActiveScene(player, startupSceneID);
+            BindInputScene(player, activeScene);
+            if (!RenderFrame(player, activeScene, presented, error)) return false;
+        }
+        const auto width = render ? player.Viewport->GetStatistics().Width : 0;
+        const auto height = render ? player.Viewport->GetStatistics().Height : 0;
+        GAMESPROUT_FRAME_COUNT(Player, "player/width", width);
+        GAMESPROUT_FRAME_COUNT(Player, "player/height", height);
+        if (plan.Advance && !player.Runtime->EndFrame(error)) return false;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        if (options.Client.Enabled && !player.Multiplayer.UsesReplication() &&
+            !player.Multiplayer.TickProject(*player.Runtime, error)) return false;
+#endif
+        if (plan.Advance) ++frame;
+        // A zero-sized swapchain did not wait for VSync. Keep pumping without spinning.
+        if (render && (!width || !height)) schedule.Begin(start, 60);
+        const auto remaining = schedule.Remaining(Clock::now());
+        if (remaining.count() > 0) {
+            GAMESPROUT_FRAME_SCOPE(Player, "player/wait");
+            SDL_DelayNS(static_cast<Uint64>(remaining.count()));
+        }
+    }
+#if defined(_WIN32) && defined(GPLAYER_LOCAL_MULTIPLAYER)
+    setWindowPerformance(false);
+#endif
+    if (options.Frames && player.Viewport && !presented) {
+        error = "No frame was presented within the requested frame count";
+        return false;
+    }
+    return true;
+}
+}
+
+#if defined(_WIN32) && defined(GPLAYER_LOCAL_MULTIPLAYER)
+int wmain(int argc, wchar_t** wide) {
+#else
+int main(int argc, char** argv) {
+#endif
+#if defined(SDL_MAIN_HANDLED)
+    SDL_SetMainReady();
+#endif
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
+    try {
+#if defined(_WIN32) && defined(GPLAYER_LOCAL_MULTIPLAYER)
+        GPlayer::WindowsArguments arguments;
+        char** argv = arguments.Read(argc, wide);
+        if (!argv) {
+            std::cerr << "GameSprout Player: invalid Unicode launch argument\n";
+            return 1;
+        }
+#endif
+        std::string error;
+        if (RunPlayer(argc, argv, error)) return 0;
+        std::cerr << "GameSprout Player: " << error << '\n';
+    } catch (const std::exception& failure) {
+        std::cerr << "GameSprout Player: " << failure.what() << '\n';
+    }
+    return 1;
+}

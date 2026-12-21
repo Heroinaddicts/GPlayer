@@ -1,0 +1,420 @@
+#include "ReliableUdpLink.h"
+#include <Foundation/StandaloneNet.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <thread>
+#include <utility>
+
+namespace {
+using Link = GPlayer::ReliableUdpLink;
+using Event = GPlayer::ReliableUdpEvent;
+using Type = GPlayer::ReliableUdpEventType;
+using Bytes = std::vector<std::uint8_t>;
+using namespace std::chrono_literals;
+
+#define REQUIRE(expr) do { if (!(expr)) throw std::runtime_error( \
+    std::string("line ") + std::to_string(__LINE__) + ": " #expr); } while (false)
+
+template<class Step>
+void Wait(Step step) {
+    const auto until = std::chrono::steady_clock::now() + 25s;
+    while (!step()) {
+        if (std::chrono::steady_clock::now() > until) throw std::runtime_error("dispatch timeout");
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
+Bytes Payload(std::size_t size, unsigned seed) {
+    Bytes bytes(size);
+    for (auto& b : bytes) {
+        seed = seed * 1664525u + 1013904223u;
+        b = static_cast<std::uint8_t>(seed >> 24);
+    }
+    return bytes;
+}
+
+struct Pair {
+    Link Server, Client;
+    std::uint32_t AtServer{}, AtClient{};
+    void Pump() { Server.Pump(); Client.Pump(); }
+    Event Next(Link& from, Type type) {
+        Event e;
+        Wait([&] { Pump(); return from.Poll(e); });
+        if (e.Type != type) throw std::runtime_error("unexpected link event: " + e.Error);
+        REQUIRE(e.Peer != 0);
+        return e;
+    }
+    void Connect() {
+        REQUIRE(Client.ConnectDirect("127.0.0.1", Server.Port()));
+        REQUIRE(Client.Port() == Server.Port());
+        AtServer = Next(Server, Type::Connected).Peer;
+        AtClient = Next(Client, Type::Connected).Peer;
+    }
+    Pair() { REQUIRE(Server.Listen(0)); Connect(); }
+};
+
+void Endpoints() {
+    Link link;
+    REQUIRE(!link.Listen(0, 0));
+    REQUIRE(!link.Listen(0, 33));
+    REQUIRE(!link.Connect(0));
+    REQUIRE(!link.ConnectDirect("0.0.0.0", 1234));
+    for (std::string_view bad : {"localhost", "127.1", "1.01.2.3", "1.2.3.256", "224.1.2.3",
+                                 "0.0.0.1", "127.0.0.255", "127.0.0.1:90", "127.0.0.1 "}) {
+        REQUIRE(!link.ListenDirect(bad, 0, 1));
+        REQUIRE(!link.ConnectDirect(bad, 1));
+        REQUIRE(!link.LastError().empty() && link.Port() == 0);
+    }
+    REQUIRE(!link.ConnectDirect(std::string_view("127.0.0.1\0x", 11), 1));
+    REQUIRE(link.ListenDirect("0.0.0.0", 0, 1));
+    REQUIRE(link.Port() && !link.Connect(link.Port()));
+    Link other;
+    REQUIRE(!other.ListenDirect("0.0.0.0", link.Port(), 1));
+    REQUIRE(!other.LastError().empty() && other.Port() == 0);
+    REQUIRE(other.Connect(link.Port()));
+    Event e;
+    Wait([&] { other.Pump(); link.Pump(); return link.Poll(e); });
+    REQUIRE(e.Type == Type::Connected);
+    REQUIRE(!link.Poll(e) && e.Type == Type::Connected && e.Peer);
+}
+
+void Framing() {
+    Pair pair;
+    constexpr std::array<std::size_t, 9> sizes = {
+        0, 1, 65527, 65528, 65529, 65535, 65536, 65537, Link::MaxFrameBytes};
+    REQUIRE(!pair.Client.Send(pair.AtClient, Bytes(Link::MaxFrameBytes + 1)));
+    REQUIRE(pair.Client.LastError() == "frame too large");
+    for (auto n : sizes) {
+        auto data = Payload(n, 7);
+        REQUIRE(pair.Client.Send(pair.AtClient, data));
+        REQUIRE(pair.Client.LastError().empty());
+        data.assign(n, 0);
+    }
+    for (auto n : sizes) {
+        auto frame = pair.Next(pair.Server, Type::Frame);
+        REQUIRE(frame.Peer == pair.AtServer && frame.Data == Payload(n, 7));
+        REQUIRE(pair.Server.Send(pair.AtServer, frame.Data));
+    }
+    for (auto n : sizes) {
+        auto frame = pair.Next(pair.Client, Type::Frame);
+        REQUIRE(frame.Peer == pair.AtClient && frame.Data == Payload(n, 7));
+    }
+}
+
+void Backpressure() {
+    Pair pair;
+    auto& sender = pair.Client;
+    auto& receiver = pair.Server;
+    const auto id = pair.AtClient;
+    const Bytes a = Payload(Link::MaxFrameBytes, 1), b = Payload(Link::MaxFrameBytes, 2);
+    REQUIRE(sender.Send(id, a) && sender.Send(id, b));
+    REQUIRE(!sender.Send(id, Bytes{1}) && sender.LastError() == "send queue full");
+    Wait([&] { pair.Pump(); return sender.Send(id, a); });
+    // Pump without polling, then observe the entire published byte budget
+    // in a single drain. On a slow machine the first drain can be smaller.
+    for (int i = 0; i < 300; ++i) {
+        pair.Pump();
+        std::this_thread::sleep_for(2ms);
+    }
+    const std::array expected{&a, &b, &a};
+    std::size_t frames = 0;
+    Event pending;
+    while (receiver.Poll(pending)) {
+        REQUIRE(pending.Type == Type::Frame && frames < expected.size());
+        REQUIRE(pending.Data == *expected[frames]);
+        ++frames;
+    }
+    REQUIRE(frames * Link::MaxFrameBytes <= Link::MaxPendingBytes);
+    std::cout << "published bytes before draining: " << frames * Link::MaxFrameBytes << '\n';
+    while (frames < expected.size()) {
+        REQUIRE(pair.Next(receiver, Type::Frame).Data == *expected[frames]);
+        ++frames;
+    }
+
+    // Withhold polls beyond the link event and transport queue budgets.
+    auto tag = [](std::size_t n) {
+        return Bytes{static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n)};
+    };
+    std::size_t sent = 0, received = 0;
+    for (; sent < Link::MaxQueuedFrames; ++sent) REQUIRE(sender.Send(id, tag(sent)));
+    REQUIRE(!sender.Send(id, tag(sent)) && sender.LastError() == "send queue full");
+    constexpr auto goal = Link::MaxPendingEvents * 4;
+    auto send = [&] {
+        while (sent < goal && sender.Send(id, tag(sent))) ++sent;
+        REQUIRE(sent == goal || sender.LastError() == "send queue full");
+    };
+    auto receive = [&] {
+        Event e;
+        while (receiver.Poll(e)) {
+            REQUIRE(e.Type == Type::Frame && e.Peer == pair.AtServer);
+            REQUIRE(e.Data == tag(received));
+            ++received;
+        }
+    };
+    // The 512th event waits for the reserved disconnect slot.
+    for (int i = 0; i < 180; ++i) {
+        send();
+        pair.Pump();
+        std::this_thread::sleep_for(2ms);
+    }
+    Wait([&] { send(); pair.Pump(); return sent > Link::MaxPendingEvents; });
+    receive();
+    REQUIRE(received < Link::MaxPendingEvents && sent > Link::MaxPendingEvents);
+    std::cout << "sent before draining: " << sent << ", published: " << received << '\n';
+    Wait([&] { send(); pair.Pump(); receive(); return received == goal; });
+    // A control event must still fit behind the queued frames.
+    sent = received = 0;
+    for (int i = 0; i < 150; ++i) {
+        send();
+        pair.Pump();
+        std::this_thread::sleep_for(2ms);
+    }
+    receiver.Disconnect(pair.AtServer);
+    bool closed = false;
+    while (receiver.Poll(pending)) {
+        REQUIRE(!closed && pending.Peer == pair.AtServer);
+        closed = pending.Type == Type::Disconnected;
+        if (!closed) {
+            REQUIRE(pending.Type == Type::Frame && pending.Data == tag(received));
+            ++received;
+        }
+    }
+    REQUIRE(closed && received < Link::MaxPendingEvents);
+}
+
+void Lifetime() {
+    Pair pair;
+    const auto first = pair.AtClient;
+    const auto port = pair.Server.Port();
+    const auto frame = Payload(65537, 3);
+    REQUIRE(pair.Server.Send(pair.AtServer, frame));
+    const auto saved = pair.Next(pair.Client, Type::Frame);
+    pair.Server.Disconnect(pair.AtServer);
+    pair.Server.Disconnect(pair.AtServer);
+    Event e;
+    REQUIRE(pair.Server.Poll(e) && e.Type == Type::Disconnected && e.Peer == pair.AtServer);
+    REQUIRE(!pair.Server.Poll(e));
+    REQUIRE(!pair.Server.Send(pair.AtServer, {}));
+    REQUIRE(pair.Next(pair.Client, Type::Disconnected).Peer == first);
+    REQUIRE(!pair.Client.Port() && pair.Server.Port() == port);
+    pair.Connect();
+    REQUIRE(pair.AtClient != first && !pair.Client.Send(first, {}));
+    REQUIRE(pair.Client.Send(pair.AtClient, Bytes(Link::MaxFrameBytes, 7)));
+    pair.Client.Pump();
+    pair.Client.Close();
+    pair.Server.Close();
+    REQUIRE(saved.Data == frame);
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(pair.Server.Listen(port));
+        REQUIRE(pair.Client.Connect(port));
+        pair.Pump();
+        pair.Client.Close();
+        pair.Server.Close();
+        pair.Pump();
+        REQUIRE(!pair.Server.Port() && !pair.Client.Port());
+        REQUIRE(!pair.Server.Poll(e) && !pair.Client.Poll(e));
+    }
+    REQUIRE(pair.Server.Listen(port));
+    pair.Connect();
+    REQUIRE(pair.Client.Send(pair.AtClient, {}));
+    REQUIRE(pair.Next(pair.Server, Type::Frame).Data.empty());
+}
+
+void TimelyClose() {
+    // A local orderly stop must be seen without waiting for a 10 s timeout.
+    // No additional Pump calls on the side that was stopped.
+    for (int mode = 0; mode < 4; ++mode) {
+        Pair pair;
+        const bool clientStops = mode != 1;
+        auto& stopped = clientStops ? pair.Client : pair.Server;
+        auto& other = clientStops ? pair.Server : pair.Client;
+        auto expected = clientStops ? pair.AtServer : pair.AtClient;
+        std::unique_ptr<Link> extra;
+        if (mode == 3) {
+            // Destroy a connected, independently owned client.
+            extra = std::make_unique<Link>();
+            REQUIRE(extra->Connect(pair.Server.Port()));
+            Event opened;
+            Wait([&] { extra->Pump(); pair.Pump(); return pair.Server.Poll(opened); });
+            REQUIRE(opened.Type == Type::Connected);
+            expected = opened.Peer;
+            REQUIRE(expected != pair.AtServer);
+            Wait([&] { extra->Pump(); pair.Pump(); return extra->Poll(opened); });
+            REQUIRE(opened.Type == Type::Connected);
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (mode == 2) stopped.Disconnect(pair.AtClient);
+        if (extra) extra.reset();
+        else stopped.Close();
+        Event e;
+        Wait([&] {
+            other.Pump();
+            if (other.Poll(e)) return true;
+            REQUIRE(std::chrono::steady_clock::now() - now < 2s);
+            return false;
+        });
+        REQUIRE(e.Type == Type::Disconnected && e.Peer == expected);
+        const auto elapsed = std::chrono::steady_clock::now() - now;
+        std::cout << "close mode " << mode << " peer notified in "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms\n";
+        REQUIRE(elapsed < 2s);
+        if (mode == 3) {
+            REQUIRE(pair.Client.Send(pair.AtClient, Bytes{42}));
+            const auto surviving = pair.Next(pair.Server, Type::Frame);
+            REQUIRE(surviving.Peer == pair.AtServer && surviving.Data == Bytes{42});
+        }
+    }
+}
+
+struct RawPeer final : Foundation::IReliableUdper {
+    bool Open = false, Closed = false;
+    std::vector<Bytes> Messages;
+    void OnConnected() override { Open = true; }
+    void OnConnectFailed() override { Closed = true; }
+    void OnDisconnected() override { Closed = true; }
+    void OnReceive(const void* data, int size) override {
+        const auto* p = static_cast<const std::uint8_t*>(data);
+        Messages.emplace_back(p, p + size);
+    }
+};
+
+void Capacity() {
+    Link server;
+    REQUIRE(server.Listen(0, Link::MaxPeers));
+    Foundation::StandaloneNet net;
+    REQUIRE(net.Start());
+    std::array<RawPeer, Link::MaxPeers + 1> clients;
+    std::set<std::uint32_t> ids;
+    Event e;
+    auto pump = [&] { net.Update(); server.Pump(); };
+    for (std::size_t i = 0; i < Link::MaxPeers; ++i) {
+        REQUIRE(net.Api()->LaunchReliableUdper(&clients[i], "127.0.0.1", server.Port()));
+        Wait([&] { pump(); return clients[i].Open && server.Poll(e); });
+        REQUIRE(e.Type == Type::Connected && e.Peer && ids.insert(e.Peer).second);
+        REQUIRE(server.Send(e.Peer, Bytes{static_cast<std::uint8_t>(i)}));
+    }
+    REQUIRE(net.Api()->LaunchReliableUdper(&clients.back(), "127.0.0.1", server.Port()));
+    Wait([&] { pump(); REQUIRE(!server.Poll(e)); return clients.back().Closed; });
+    for (std::size_t i = 0; i < Link::MaxPeers; ++i) {
+        Wait([&] { pump(); return !clients[i].Messages.empty(); });
+        const Bytes expected{0,0,0,1,0,0,0,0,static_cast<std::uint8_t>(i)};
+        REQUIRE(clients[i].Messages.front() == expected);
+    }
+    const auto large = Payload(Link::MaxFrameBytes, 9);
+    auto& messages = clients[0].Messages;
+    messages.clear();
+    REQUIRE(server.Send(*ids.begin(), large));
+    Wait([&] { pump(); return messages.size() >= 65; });
+    REQUIRE(messages.size() == 65);
+    std::size_t offset = 0;
+    for (const auto& msg : messages) {
+        REQUIRE(msg.size() == (offset < 64 * 65528 ? 65536 : 520));
+        REQUIRE(msg[0] == 0 && msg[1] == 64 && msg[2] == 0 && msg[3] == 0);
+        REQUIRE(msg[4] == 0 && msg[5] == (offset >> 16) &&
+                msg[6] == ((offset >> 8) & 255) && msg[7] == (offset & 255));
+        REQUIRE(std::equal(msg.begin() + 8, msg.end(), large.begin() + offset));
+        offset += msg.size() - 8;
+    }
+    REQUIRE(offset == large.size());
+    for (auto id : ids) server.Disconnect(id);
+    while (server.Poll(e)) REQUIRE(e.Type == Type::Disconnected && ids.erase(e.Peer) == 1);
+    REQUIRE(ids.empty());
+}
+
+void Replacement() {
+    Link server;
+    REQUIRE(server.Listen(0));
+    Foundation::StandaloneNet net;
+    REQUIRE(net.Start());
+    std::array<RawPeer, Link::MaxPeers + 1> clients;
+    std::array<std::uint32_t, Link::MaxPeers> ids{};
+    auto launch = [&](RawPeer& client) {
+        REQUIRE(net.Api()->LaunchReliableUdper(&client, "127.0.0.1", server.Port()));
+    };
+    auto pump = [&] { net.Update(); server.Pump(); };
+    Event e;
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        launch(clients[i]);
+        Wait([&] { pump(); return clients[i].Open && server.Poll(e); });
+        REQUIRE(e.Type == Type::Connected);
+        ids[i] = e.Peer;
+    }
+    // Let the workers complete both operations without dispatching on the
+    // server. The next server update visits old pipes before the new pipe.
+    clients.front().Close();
+    Wait([&] { net.Update(); return clients.front().Closed; });
+    launch(clients.back());
+    Wait([&] { net.Update(); return clients.back().Open; });
+    server.Pump();
+    REQUIRE(server.Poll(e) && e.Type == Type::Disconnected && e.Peer == ids.front());
+    REQUIRE(server.Poll(e) && e.Type == Type::Connected && e.Peer != 0);
+    const auto replacement = e.Peer;
+    REQUIRE(std::find(ids.begin(), ids.end(), replacement) == ids.end());
+    REQUIRE(!server.Poll(e) && !server.Send(ids.front(), {}));
+    REQUIRE(server.Send(replacement, Bytes{123}));
+    REQUIRE(server.Send(ids.back(), Bytes{45}));
+    Wait([&] {
+        pump();
+        return !clients.back().Messages.empty() && !clients[ids.size() - 1].Messages.empty();
+    });
+    REQUIRE(clients.back().Messages.front().back() == 123);
+    REQUIRE(clients[ids.size() - 1].Messages.front().back() == 45);
+    REQUIRE(!server.Poll(e));
+}
+
+void InvalidFragments() {
+    Link server;
+    REQUIRE(server.Listen(0, 1));
+    Foundation::StandaloneNet net;
+    REQUIRE(net.Start());
+    for (int test = 0; test < 6; ++test) {
+        RawPeer remote;
+        REQUIRE(net.Api()->LaunchReliableUdper(&remote, "127.0.0.1", server.Port()));
+        Event e;
+        auto step = [&] { net.Update(); server.Pump(); return remote.Open && server.Poll(e); };
+        Wait(step);
+        REQUIRE(e.Type == Type::Connected);
+        const auto peer = e.Peer;
+        auto write = [&](Bytes msg) { REQUIRE(remote.Send(msg.data(), static_cast<int>(msg.size()))); };
+        if (test == 0) write({0,0,0,0});
+        if (test == 1) write({0,64,0,1,0,0,0,0});
+        if (test == 2) write({0,0,0,2,0,0,0,1,42});
+        if (test == 3) write({0,0,0,2,0,0,0,0,42});
+        if (test >= 4) {
+            Bytes first(65536, 0);
+            first[1] = 1;  // total 65536, first payload 65528
+            write(std::move(first));
+            if (test == 4) write({0,0,255,249,0,0,255,248,42}); // changed total
+            else write({0,1,0,0,0,0,255,255,42}); // offset gap
+        }
+        Wait(step);
+        REQUIRE(e.Type == Type::Disconnected && e.Peer == peer);
+        REQUIRE(e.Error.find("fragment") != std::string::npos);
+        REQUIRE(!server.Poll(e));
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    REQUIRE(argc == 2);
+    std::string_view name(argv[1]);
+    if (name == "Endpoints") Endpoints();
+    else if (name == "Framing") Framing();
+    else if (name == "Backpressure") Backpressure();
+    else if (name == "Lifetime") Lifetime();
+    else if (name == "Capacity") Capacity();
+    else if (name == "Replacement") Replacement();
+    else if (name == "InvalidFragments") InvalidFragments();
+    else if (name == "TimelyClose") TimelyClose();
+    else throw std::runtime_error("unknown check");
+    std::cout << name << " passed\n";
+} catch (const std::exception& ex) {
+    std::cerr << ex.what() << '\n';
+    return 1;
+}

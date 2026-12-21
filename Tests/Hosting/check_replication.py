@@ -1,0 +1,368 @@
+"""Real GameSproutServer + two headless Player processes, using the script compiler."""
+from contextlib import ExitStack, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+import argparse
+import hashlib
+import heapq
+import http.server
+import json
+import os
+from pathlib import Path
+import queue
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+from package_layout import LOGIC, NO_WINDOW, RUNTIME, stage
+
+from check_hosting import Handler, LOOPBACK, launch_server, receive
+from check_clients import clean
+
+
+def write_json(path, obj):
+    path.write_text(json.dumps(obj), encoding="utf-8")
+
+
+def compile_project(root, tool, scripts=Path(__file__).parent / "Replication"):
+    assets = root / "Assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    (root / "Info").mkdir(exist_ok=True)
+    write_json(root / "Info/GameLogic.json", {"Version": 1, "Guid": "f00112233445566778899aabbccddeef"})
+    # The scene fixture binds the first two source GUIDs to the server and client scripts.
+    names = ["Rules.h", "Display.h"]
+    names.extend(sorted(p.name for p in scripts.glob("*.h") if p.name not in names))
+    names.extend(("Rules.cpp", "Display.cpp"))
+    for n, name in enumerate(names, 1):
+        if name.endswith(".cpp"):
+            (assets / name).write_text('#include "' + name[:-4] + '.h"\n', encoding="utf-8")
+        else:
+            shutil.copyfile(scripts / name, assets / name)
+        write_json(assets / (name + ".meta"), {"Version": 1, "ImporterType": "Script",
+                                                "Guid": str(n) + "00112233445566778899aabbccddeef"})
+    env = dict(os.environ, PATH=str(tool.parent.parent) + os.pathsep + os.environ["PATH"])
+    subprocess.run([tool, f"--ProjectRoot={root}"], check=True, timeout=160, env=env,
+                   creationflags=NO_WINDOW)
+    return root / "Library/ScriptBuild/Build/Output" / LOGIC
+
+
+class Process:
+    def __init__(self, stack, child, name):
+        self.child = child
+        self.lines = []
+        self.name = name
+        stack.callback(clean, child)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+        print(name, "PID", child.pid, flush=True)
+
+    def read(self):
+        for line in self.child.stdout:
+            value = line.decode(errors="replace").rstrip()
+            self.lines.append(value)
+            if value.startswith(("RULE ", "INITIAL ", "VIEW ", "GS_CLIENT_CONNECTED ", "GATE ", "REPLY ",
+                                 "TIMELINE ", "READY ", "AUTHORITY ", "SIGNAL ", "DONE ")):
+                print(self.name, value, flush=True)
+
+    def expect(self, line):
+        deadline = time.monotonic() + 12
+        while line not in self.lines:
+            if self.child.poll() is not None or time.monotonic() > deadline:
+                raise AssertionError((self.name, line, self.child.poll(), self.lines[-20:]))
+            time.sleep(.01)
+
+    def check(self, prefix, expected):
+        values = [s.removeprefix(prefix) for s in self.lines if s.startswith(prefix)]
+        assert values == expected, (self.name, prefix, expected, values)
+
+    def finish(self, code=0):
+        self.child.wait(timeout=8)
+        self.reader.join(timeout=2)
+        assert not self.reader.is_alive() and self.child.returncode == code, (self.name, self.lines[-20:])
+
+
+def pump(controller, reports, stop):
+    # Script compilation and process startup need not fit in a single heartbeat.
+    seq = 2
+    while True:
+        stopping = stop.is_set()
+        report = receive(controller, "heartbeat", seq, "stop" if stopping else "continue", lease=40)
+        if stopping:
+            return
+        if report["progress"] > 0:
+            print("heartbeat", report["progress"], "players", report["players"], flush=True)
+            reports.put((time.monotonic(), report["players"]))
+        seq += 1
+
+
+def prepare_packages(root, args, logic, *, clients=("a", "b")):
+    host = root / "Package"
+    host.mkdir()
+    subprocess.run([args.fixture, host, "--replication"], check=True, timeout=10,
+                   creationflags=NO_WINDOW)
+    server = stage(host, args.server, logic)
+    players = [stage(root / name, args.player, logic, game=host / "Game") for name in clients]
+    for name in (RUNTIME, LOGIC):
+        hashes = {hashlib.sha256((exe.parent / name).read_bytes()).hexdigest() for exe in (server, *players)}
+        assert len(hashes) == 1, (name, hashes)
+        print(name, hashes.pop())
+    return server, players
+
+
+def launch_client(stack, players, index, port, instance, host):
+    exe = players[index - 1]
+    return Process(stack, subprocess.Popen(
+        [exe, "--headless", "--multiplayer", "--host=" + host, f"--port={port}",
+         "--transport=udp", f"--instance={instance}", f"--client-index={index}"],
+        cwd=exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        creationflags=NO_WINDOW), f"client{index}")
+
+
+def start_client(stack, players, index, initial, port, instance, host=LOOPBACK):
+    proc = launch_client(stack, players, index, port, instance, host)
+    proc.expect(f"GS_CLIENT_CONNECTED {index} {instance}")
+    proc.expect(f"INITIAL {initial} 1")
+    return proc
+
+
+def direct_connection(server, players):
+    # Windows routes the full 127/8 range to loopback. Keep all traffic local
+    # and make any accidental connection to the default address observable.
+    destination = "127.0.0.2"
+
+    def start_server(port, *, direct=True):
+        return Process(stack, launch_server(controller, port, server, "b102", cwd=server.parent,
+                       options=["--direct-ipv4=" + destination] if direct else [],
+                       listener=dict(host=LOOPBACK, port=port, transport="udp")), "server")
+
+    with http.server.HTTPServer((LOOPBACK, 0), Handler) as controller, ExitStack() as stack:
+        controller.timeout = 12
+        for address in (LOOPBACK, destination):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+                occupied.bind((address, 0))
+                failed = start_server(occupied.getsockname()[1], direct=address == destination)
+                failure = receive(controller, "failed", 1, "stop")
+                assert (failure["stage"], failure["code"]) == ("bind", "REPLICATION_BIND_FAILED"), failure
+                failed.finish(1)
+                print("PASS occupied game interface", address, failure["stage"], failure["code"])
+        trap = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        trap.bind((LOOPBACK, 0))
+        port = trap.getsockname()[1]
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unavailable:
+            unavailable.bind((destination, port))
+            rejected = launch_client(stack, players, 1, port, "inst-1", destination)
+            rejected.finish(1)
+            rejected.check("GS_CLIENT_CONNECTED ", [])
+            prefix = f"GameSprout Player: Game UDP {destination}:{port}: "
+            assert any(line.startswith(prefix) for line in rejected.lines), rejected.lines
+            assert not select.select([trap], [], [], 0)[0], "Connection fell back to 127.0.0.1"
+            print("PASS unreachable game endpoint", next(line for line in rejected.lines if line.startswith(prefix)))
+        # A TCP listener sharing the numeric port must never see a game connection.
+        tcp = stack.enter_context(socket.socket())
+        tcp.bind((destination, port))
+        tcp.listen()
+        srv = start_server(port)
+        receive(controller, "ready", 1, lease=40)
+        client = start_client(stack, players, 1, 100, port, "inst-1", destination)
+        client.expect("VIEW 100 -1 0")
+        assert receive(controller, "heartbeat", 2, "stop")["players"] == 1
+        srv.finish()
+        client.finish(1)
+        assert any(f"Game UDP {destination}:{port}:" in line for line in client.lines), client.lines
+        assert not select.select([trap, tcp], [], [], 0)[0], "Unexpected connection to loopback or TCP"
+        print("PASS direct reliable UDP attachment, snapshot, server disconnect and no fallback", destination, port)
+
+
+class LossyRoute:
+    """One isolated UDP route. Never inspect or reconstruct KCP packets."""
+
+    def __init__(self, stack, destination, *, delays_ms=(0,)):
+        self.server = destination
+        self.client = None
+        self.socket = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        self.socket.bind((LOOPBACK, 0))
+        self.port = self.socket.getsockname()[1]
+        self.socket.settimeout(.05)
+        self.stopping = threading.Event()
+        self.retiring = threading.Event()
+        self.drop = {"up": threading.Event(), "down": threading.Event()}
+        self.dropped = {"up": 0, "down": 0}
+        self.duplicate = {"up": threading.Event(), "down": threading.Event()}
+        self.duplicated = {"up": 0, "down": 0}
+        self.delays_ms = delays_ms
+        self.scheduled = {"up": 0, "down": 0}
+        self.sent = {"up": 0, "down": 0}
+        executor = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        self.worker = executor.submit(self.forward)
+        stack.callback(self.close)
+
+    def close(self):
+        self.stopping.set()
+        self.worker.result(timeout=2)
+
+    def forward(self):
+        pending = []
+        order = 0
+        while not self.stopping.is_set():
+            now = time.monotonic()
+            while pending and pending[0][0] <= now:
+                _, _, direction, target, data = heapq.heappop(pending)
+                self.socket.sendto(data, target)
+                self.sent[direction] += 1
+            wait = min(.05, pending[0][0] - now) if pending else .05
+            if not select.select([self.socket], [], [], wait)[0]:
+                continue
+            try:
+                data, source = self.socket.recvfrom(65535)
+            except ConnectionResetError as exc:
+                # Windows can deliver ICMP Port Unreachable after a queued
+                # datagram reached a client which the fixture already stopped.
+                # Continue draining its upstream disconnect to the server.
+                if self.retiring.is_set() and getattr(exc, "winerror", None) == 10054:
+                    continue
+                raise
+            if source == self.server:
+                direction, target = "down", self.client
+            else:
+                if self.client is None:
+                    self.client = source
+                assert source == self.client, (source, self.client)
+                direction, target = "up", self.server
+            if self.drop[direction].is_set():
+                self.drop[direction].clear()
+                self.dropped[direction] += 1
+                continue
+            delay = self.delays_ms[self.scheduled[direction] % len(self.delays_ms)]
+            self.scheduled[direction] += 1
+            due = time.monotonic() + delay / 1000
+            order += 1
+            heapq.heappush(pending, (due, order, direction, target, data))
+            if self.duplicate[direction].is_set():
+                self.duplicate[direction].clear()
+                self.duplicated[direction] += 1
+                order += 1
+                heapq.heappush(pending, (due + .003, order, direction, target, data))
+
+
+def check_updates(a, b, step, *, late_join):
+    step(2, "80 17 2")
+    a.expect("VIEW 80 17 2")
+    b.expect("VIEW 80 -1 2")
+    step(3, "80 17 2")  # All three attempted changes rejected.
+    step(4, "80 25 2")
+    a.expect("VIEW 80 -1 3")
+    b.expect("VIEW 80 25 3")
+    step(5, "70 25 2")
+    for client in (a, b):
+        client.expect("VIEW 70 -1 1")
+    step(6, "60 25 2")  # Pure attribute delta without any object tree edit.
+    for client in (a, b):
+        client.expect("VIEW 60 -1 1")
+    for client in (a, b):
+        client.child.stdin.write(b"stop\n")
+        client.child.stdin.flush()
+        client.finish()
+        client.check("RULE ", [])
+        client.check("STALE ", [])
+    a.check("INITIAL ", ["100 1"])
+    b.check("INITIAL ", ["90 1" if late_join else "100 1"])
+    a.check("VIEW ", ["100 -1 0", "90 17 1", "80 17 2", "80 -1 3", "70 -1 1", "60 -1 1"])
+    first = [] if late_join else ["100 -1 0"]
+    b.check("VIEW ", first + ["90 -1 1", "80 -1 2", "80 25 3", "70 -1 1", "60 -1 1"])
+
+
+@contextmanager
+def local_server(server, *, bind=None):
+    host = server.parent
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as free:
+        free.bind((bind or LOOPBACK, 0))
+        port = free.getsockname()[1]
+    with http.server.HTTPServer((LOOPBACK, 0), Handler) as controller, ExitStack() as stack:
+        controller.timeout = 12
+        srv = Process(stack, launch_server(controller, port, server, "b102", cwd=host,
+                      options=["--direct-ipv4=" + bind] if bind else [],
+                      listener=dict(host=LOOPBACK, port=port, transport="udp")), "server")
+        receive(controller, "ready", 1, lease=40)
+        reports, stop = queue.Queue(), threading.Event()
+        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        stack.callback(stop.set)
+        heartbeats = worker.submit(pump, controller, reports, stop)
+
+        def count(expected):
+            # Seat reuse must be confirmed by a fresh heartbeat, never a prior count.
+            start = time.monotonic()
+            while time.monotonic() < start + 15:
+                if heartbeats.done():
+                    heartbeats.result()
+                try:
+                    when, players = reports.get(timeout=.25)
+                except queue.Empty:
+                    continue
+                if when >= start and players == expected:
+                    return
+            raise AssertionError(f"No running server heartbeat with {expected} players")
+
+        yield stack, srv, port, count
+        stop.set()
+        heartbeats.result(timeout=15)
+        srv.finish()
+
+
+def run(root, args, logic):
+    server, players = prepare_packages(root, args, logic)
+    if sys.platform == "win32":
+        direct_connection(server, players)
+        # Only the game listener is wildcard. The control protocol is still
+        # loopback and the two clients dial distinct, concrete destinations.
+        with local_server(server, bind="0.0.0.0") as (stack, srv, port, count):
+            for seat, target in enumerate((LOOPBACK, "127.0.0.2"), 1):
+                client = start_client(stack, players, seat, 100, port, "inst-1", target)
+                client.expect("VIEW 100 -1 0")
+            count(2)
+            print("PASS wildcard game listener, concrete destinations and two admitted clients")
+    host = server.parent
+    with local_server(server) as (stack, srv, port, count):
+        srv.expect("RULE 0 100 0 0")
+
+        def step(number, values):
+            (host / "rule-step.txt").write_text(str(number), encoding="ascii")
+            srv.expect(f"RULE {number} {values}")
+
+        route = LossyRoute(stack, (LOOPBACK, port))
+        # Lose the first upstream datagram, then one in each direction after
+        # admission. The same world updates and exactly-once assertions apply.
+        route.drop["up"].set()
+        a = start_client(stack, players, 1, 100, route.port, "inst-1")
+        assert route.dropped["up"] == 1
+        for gate in route.drop.values():
+            gate.set()
+        a.expect("VIEW 100 -1 0")
+        step(1, "90 17 1")
+        a.expect("VIEW 90 17 1")
+        b = start_client(stack, players, 2, 90, port, "inst-1")
+        b.expect("VIEW 90 -1 1")
+        assert len({p.child.pid for p in (srv, a, b)}) == 3
+        count(2)
+        check_updates(a, b, step, late_join=True)
+        assert route.dropped == {"up": 2, "down": 1}, route.dropped
+        print("PASS reliable UDP through packet loss", route.sent, route.dropped)
+    srv.check("VIEW ", [])
+    srv.check("INITIAL ", [])
+    print("PASS real server and two Players, late join, owner changes, rollback, subtree and Health deltas")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    for arg in ("server", "player", "fixture"):
+        parser.add_argument("--" + arg, type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--compiler", type=Path)
+    source.add_argument("--logic", type=Path)
+    arguments = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="gp-") as folder:
+        work = Path(folder).resolve()
+        run(work, arguments, arguments.logic or compile_project(work / "p", arguments.compiler.resolve()))

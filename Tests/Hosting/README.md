@@ -1,0 +1,263 @@
+# Windows、macOS 与 Linux 无头 Server 与 Hosting 联调
+
+`GameSproutServer --hosted`（Windows 程序名为 `GameSproutServer.exe`）是独立服务器入口，使用 [Hosting v1 宿主协议](https://github.com/Heroinaddicts/GameSproutHosting/blob/main/docs/api.md)。进程不创建窗口、渲染视口或输入设备。普通 `GPlayer` 保留单机入口，不编译 Hosting 控制通道，不需要调度服务。服务器进程只能由知道本次分配身份和租约的启动方拉起。
+
+## Linux x64 构建与后台回归
+
+先按[Linux 托管服务器模板](../../Platforms/Linux/README.md)准备同版 SDK。下面从仓库根目录运行，`sdk` 设为含 `libGRuntime.so` 的模板目录，`work` 为独占的临时构建目录。脚本需要 Bash 和 Python 3。在 ARM64 Linux 上使用 x64 交叉编译器和 QEMU，在 x64 Linux 上直接运行。
+
+```bash
+args=(-G Ninja -DCMAKE_BUILD_TYPE=Release -DGRUNTIME_BINARY_DIRECTORY="$sdk")
+if [[ "$(uname -m)" != x86_64 ]]; then
+    args+=(-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64
+        -DCMAKE_CXX_COMPILER=x86_64-linux-gnu-g++
+        "-DCMAKE_CROSSCOMPILING_EMULATOR=$(command -v qemu-x86_64-static);-L;/usr/x86_64-linux-gnu")
+fi
+cmake -S GameSprout/GPlayer/Tests/ServerHost -B "$work/project" "${args[@]}"
+cmake --build "$work/project" --target PlayerServerHostFixture
+cmake -S GameSprout/GPlayer -B "$work/server" "${args[@]}" \
+    -DGAMESPROUT_SERVER_ONLY=ON -DGAMESPROUT_TEST_SERVER=ON \
+    -DGAMESPROUT_SERVER_TEST_GAMELOGIC="$work/project/Fixture/Release/libGameLogic.so"
+cmake --build "$work/server" --target ServerHostingPackage
+ctest --test-dir "$work/server" --no-tests=error --output-on-failure
+cmake -S GameSprout/GPlayer/Tests/ReplicationAdmission -B "$work/link" "${args[@]}"
+cmake --build "$work/link"
+ctest --test-dir "$work/link" --no-tests=error --output-on-failure
+```
+
+`Server.Hosting` 启动实际服务端和回环 HTTP 测试控制器，检查启动、失败回报、超时、重试、租约和排空。Linux 使用 HTTP/1.0 短连接，按 Content-Length 或连接关闭读取响应。另三项检查复制准入、管道和 ELF 入口归属。完整的 Windows 编辑器和远程 Hosting 联调需要单独验证。复测结束后清理本次独占构建目录，保留正式 SDK。
+
+## macOS 构建与后台回归
+
+Darwin 动态 Runtime 构建生成裸 Mach-O `GameSproutServer`，以 `--hosted` 启动。编辑器在 `GameSproutEditor.app/Contents/MacOS/ServerTemplate/macOS/` 下放置该程序、`libGRuntime.dylib`、`libGRHI.dylib`、`libSDL3.0.dylib` 及相应 SDK 依赖。发布时在同层加入 `libGameLogic.dylib` 和下表的 `Game/` 数据。项目动态库必须自行提供所需入口。服务器从实际可执行文件定位资源，客户端继续从 `GPlayer.app/Contents/Resources/Game/` 读取资源，从 `Contents/MacOS/` 加载动态库。
+
+勾选托管选项的 MacOSServer 使用上述布局。未勾选时继续生成原有无窗口 Player 应用包。控制通道只访问授权的 IPv4 回环地址，使用系统 libcurl，禁用代理和重定向。以下测试启动真实服务器和无窗口客户端，由独立 Python 控制器发送协议回执。外部 Hosting 服务联调仍需要匹配的 SDK，当前真实服务测试仅提供 Windows 入口。
+
+从仓库根目录执行，预先将 `sdk` 设为匹配架构的 Runtime 和 GRHI 动态库目录，`sdl` 设为 SDL3Config.cmake 所在目录，`work` 设为本次测试专用的空目录。需要 CMake、Ninja 和 Python 3。
+
+```sh
+for sample in ServerHost Multiplayer; do
+    cmake -S "GameSprout/GPlayer/Tests/$sample" -B "$work/$sample" -G Ninja \
+        -DGRUNTIME_BINARY_DIRECTORY="$sdk"
+    cmake --build "$work/$sample" --target "Player${sample}Fixture"
+done
+cmake -S GameSprout/GPlayer -B "$work/check" -G Ninja \
+    -DSDL3_DIR="$sdl" -DGAMESPROUT_SDK_DIRECTORY="$sdk" -DGAMESPROUT_TEST_SERVER=ON \
+    -DGAMESPROUT_SERVER_TEST_GAMELOGIC="$work/ServerHost/Fixture/libGameLogic.dylib" \
+    -DGAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC="$work/Multiplayer/Fixture/libGameLogic.dylib"
+cmake --build "$work/check" --target ServerHostingPackage
+ctest --test-dir "$work/check" --output-on-failure --no-tests=error
+```
+
+仅构建服务器时可省略三个测试选项，构建目标改为 `GameSproutServer`。复测完毕后清理专用目录，保留 SDK。
+
+## Windows 生成与发布
+
+在 GameSprout 根目录用 PowerShell 运行。下面以 Windows ARM64 Release 和已有的匹配 SDK 为例。
+
+```powershell
+$work = Join-Path $env:TEMP ("gs-server-" + [guid]::NewGuid().ToString("N"))
+$sdk = (Resolve-Path "Bin/PlayerTemplate/Windows").Path
+cmake -S GameSprout/GPlayer -B "$work/host" -A ARM64 `
+    "-DGRUNTIME_BINARY_DIRECTORY=$sdk" "-DGAMESPROUT_GRHI_BINARY_DIRECTORY=$sdk"
+cmake --build "$work/host" --config Release --target GameSproutServer
+```
+
+输出 `$work/host/Release/GameSproutServer.exe` 及其 Runtime 依赖。实际部署使用编辑器的服务器打包流程，构建目录里的裸 EXE 缺少游戏世界和项目 DLL，不能单独注册。
+
+| 包内相对路径 | 义务 |
+| --- | --- |
+| `GameSproutServer.exe` | 以 `--hosted` 启动。Framework 服务端可追加 `--direct-ipv4=A.B.C.D` 指定监听地址。从 EXE 路径定位包，不依赖当前目录。 |
+| `GRuntime.dll` 及 SDK 运行依赖 | 匹配架构、配置和 Runtime ABI。 |
+| `GameLogic.dll` | 必需 `GetGameSproutGameLogic`。内置复制由脚本工具另行导出 `GetGameSproutFrameworkReplicationVersion`，返回 [ReplicationModuleVersion](../../../GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h) 的当前值 2。编辑器的自定义 Host 构建要求同一 DLL 同时提供服务端和客户端入口。 |
+| `Game/Server.json` | 仅含 `{"buildId":"b102","hostProtocol":1}` 这两个字段。按项目替换构建 ID，应与 Hosting 注册值一致。 |
+| `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。 |
+| `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置与真实场景资源。启动时必须能解析并加载首个启用场景。 |
+
+脚本与宿主的二进制契约覆盖命令规约器、事件服务等跨动态库接口。工程用当前 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。这是本地模块检查，连接握手仍使用 `GS.REPL.1`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
+
+## 自定义 Host 接入
+
+独立构建 GameLogic 时，先引入 [HostApi.cmake](../../HostApi.cmake)，再调用 `target_link_libraries(GameLogic PRIVATE GameSproutHost::Api)`。这个仅含头文件的目标同时提供 Runtime 公共头。服务端包含 `<GameSproutHost/ServerHostApi.h>`，客户端包含 `<GameSproutHost/ClientHostApi.h>`。两个入口仍以 C 链接导出 `GetGameSproutServerHost` 和 `GetGameSproutClientHost`，版本分别为 1 和 2。
+
+实现 [GameSproutHost::ServerHostAPI](../../Api/GameSproutHost/ServerHostApi.h)。项目只接收实例身份、构建、监听约束和经验证的业务上下文。凭据与控制面 URL 留在 Server 进程的宿主代码里。项目对每次回调提供的视图只读，跨回调保存所需值时自行复制。
+
+1. Hosting 通过标准输入管道发送单行 UTF-8 JSON 后关闭写端。Server 在加载项目前验证回环控制地址、启动期限、代次、构建、协议和预留端点。凭据不得经由命令行或日志传递。
+2. 宿主加载场景并调用 `BeginExecution`，随后在同一线程调用一次项目 `Start`。项目自行绑定分配的 TCP 或 UDP 端口，准备资源并返回 `Starting` 或 `Ready`。不能更换端口。端口冲突用 `Failed`、`bind`、`PORT_IN_USE` 报告。
+3. 宿主以 60 Hz 固定步推进世界，`EndFrame` 成功后调用项目 `Tick`。项目就绪且至少完成一步仿真后才上报 `ready`。控制面确认前始终传入 `Starting`，项目不得接入玩家。仅在 `Serving` 回调中允许接入。回调不得阻塞主循环，不能跨线程使用 Runtime。
+4. 主线程在每个成功固定步后采集累计步数和当前连接人数。人数稳定时，控制器确认上一条报告后约 5 秒再发心跳。服务期间人数变化会提前触发心跳，具体时序见下节。授权失效、过期、旧代次被拒或收到 `stop` 时，宿主停止推进世界并执行关闭。
+5. 收到 `drain` 后永不恢复接入。项目在 `Draining` 中完成已有连接的交接与退出，全部完成且当前人数为零时返回 `Drained`。任何阶段的 `Failed` 都会结束该进程。每次进入 `Start` 都配对一次 `Stop`，包括启动失败及空项目状态。项目负责释放监听和后台任务。宿主再执行 `EndExecution`、销毁 Runtime、卸载 DLL，最后才报告 `drained`。Hosting 还须核实进程已退出才能归还资源。
+
+## 托管人数与回收时序
+
+控制器只从游戏服的 `heartbeat` 得知实际人数。原先玩家已经入场或全部离开，实例列表仍可能等到下一个 5 秒周期才更新。重复开局时，这段等待与运行包是否复用无关。
+
+- 仅在 `Serving` 阶段提前上报。非零人数发生变化后合并 100 ms 内的连续变化，窗口内多次加入沿用同一个截止点。人数归零时改用 250 ms 窗口，让最后一名玩家离开和同时发起的实例释放有机会在一次请求与回执中完成。提前上报与原 5 秒周期取较早者，实际发送发生在到期后的第一个成功固定步。
+- 窗口内恢复到上次确认的人数就取消提前上报。控制器确认 `ready` 时人数为零。报告中的人数始终取自实际连接，固定步累计数取自发送时已经完成的模拟。空场启动、初始化心跳和排空期间均沿用原有节奏，收到 `drain` 后的 `drained` 不等待人数窗口。
+- 一次只允许一条在途请求。HTTP 临时故障按 200 ms 间隔重试同一序号和完整原文。确认后，用该请求携带的人数与当前人数重新比较。确认旧报告不会吞掉在途期间发生的变更。HTTP 工作线程不采集人数，也不能独自推进模拟或续租。
+- 控制器通过心跳回执下发 `drain` 或 `stop`。若释放请求晚于零人心跳且人数不再变化，游戏服仍可能等待下一轮常规心跳。此机制不会在空闲时持续提高请求频率。
+
+## 独立后台自测
+
+测试使用 [Player 的独立服务端示例](../ServerHost)。其中的回环 UDP 报文、单客户端加入、退出和故障注入都由测试 DLL 实现。产品宿主不解析游戏协议。本测试依赖 Python 3，使用独立 HTTP 测试控制器，不需要已运行的 Hosting 服务。
+
+```powershell
+cmake -S GameSprout/GPlayer/Tests/ServerHost -B "$work/project" -A ARM64
+cmake --build "$work/project" --config Release --target PlayerServerHostFixture
+cmake -S GameSprout/GPlayer -B "$work/check" -A ARM64 `
+    "-DGRUNTIME_BINARY_DIRECTORY=$sdk" "-DGAMESPROUT_GRHI_BINARY_DIRECTORY=$sdk" `
+    -DGAMESPROUT_TEST_SERVER=ON `
+    "-DGAMESPROUT_SERVER_TEST_GAMELOGIC=$work/project/Fixture/Release/GameLogic.dll"
+cmake --build "$work/check" --config Release --target ServerHostingPackage
+ctest --test-dir "$work/check" -C Release -V
+```
+
+测试包位于 `$work/check/ServerPackage/Release`。测试覆盖场景启动、错误清单、DLL 缺失与导出错误、绑定失败、主循环进度、慢启动、控制回执重试、拒绝旧代次、接入、排空、租约失效和端口重用。`Server.Hosting` 在首条一人心跳收到 HTTP 503 后让玩家离开，校验重试保留原人数、随后独立上报零人、重新入场后恢复 5 秒周期。`Player.Multiplayer` 分别核对两个客户端的入场、逐个退出和席位复用。真正的 Hosting 服务联调还需要独立验证进程归属和回收。完成后确认进程已退出，仅清理本次独占的 `$work`。
+
+## Framework 游戏连接与时序
+
+Framework 本机联调使用回环可靠 UDP。远程游戏只使用明文可靠 UDP 直连，限受信调试网络。SSH 仅用于部署与控制。服务端监听地址和客户端连接目标分别指定，游戏端口使用本局分配值。以下示例中，服务端在网卡地址 `10.0.0.5` 监听，客户端经网络地址转换访问 `192.0.2.5` 的同一端口。两端仍需启动器分别提供 Hosting 上下文和客户端控制管道。
+
+```text
+GameSproutServer --hosted --direct-ipv4=10.0.0.5
+GPlayer.exe --multiplayer --host=192.0.2.5 --port=18103 --transport=udp --instance=inst-1 --client-index=2
+```
+
+- `--direct-ipv4` 只用于服务端。远程调试默认显式传 `--direct-ipv4=0.0.0.0`，监听所有 IPv4 网卡。指定单网卡时只绑定该地址。本机调试省略参数，仍监听 `127.0.0.1`。Hosting 控制通道始终使用回环地址。Windows 三进程测试分别让两名客户端连接 `127.0.0.1` 和 `127.0.0.2`，核对同一个通配监听的服务端报告两人入场。
+- 内置复制在默认回环地址或指定 IPv4 上绑定失败时，统一上报 `stage=bind`、`code=REPLICATION_BIND_FAILED`，然后退出。该错误码只表示绑定失败。Hosting 仅在实例尚未就绪、且复核本次实际监听地址和端口仍被占用时，才可在允许范围内另选端口重新启动。游戏服进程不会自行换号或换地址。
+- 多人客户端要求一个 `--host`，它就是实际连接目标。本机使用 `--host=127.0.0.1`。地址需为四段十进制 IPv4，不带前导零或端口。第一段范围为 1 到 223，最后一段不能是 255。环境变量不改变地址。
+- 参数缺失、重复、格式非法、远程使用 TCP 或自定义 Host 时均报错。绑定失败、连接失败、连接中断或准入超时均终止本次启动，禁止改连回环或切换到 SSH。客户端的 UDP 错误包含目标地址、端口和失败原因。单机拒绝多人参数。
+
+仅有窗口的多人 Player 可指定一个 `--server-name=<名称>`。它只影响 HUD，不能用来指定连接地址。Windows 入口从宽字符参数转成 UTF-8，保留中文、空格和补充平面字符。参数通过独立参数项传递，无需拼装 shell 命令。更新此契约时同步部署 Editor、Player、Server 与远程调试启动器。
+
+客户端在帧开始处理完窗口事件后、`AdvanceFrame` 前分发已到达的快照、动作和请求结果。完成模拟及输入结算后先提交输入、请求和回执，再渲染、调用 `EndFrame`。应用挂起时继续收发并取消输入，不推进脚本。服务器进入 `Serving` 后在每个固定步前处理输入、请求和回执，在该步 `EndFrame` 完成后生成世界、玩家状态与业务结果。后一阶段写入时收到的新消息留到下次模拟前处理。自定义 Host 保持每个正常帧结束后一次 `Tick`。
+
+窗口右上角的 RTT 由本机单调时钟计时，从客户端探测进入发送队列起，到该客户端分发匹配回显为止，包含游戏连接、排队、服务端与客户端帧调度等待。这个数值无法直接推算角色的显示延迟，后者还受输入采样、服务器实际消费的步次、远端插值及渲染影响。发起间隔至少 500 ms，最多一条在途。超过 3 秒的样本失效。
+
+## Framework 三进程复制测试
+
+续用上节的 `$work/check`，选择与当前 Runtime 头文件配套的 `GameSproutScriptBuild.exe`。这里的 `$compiler` 为该程序的绝对路径。独立构建脚本工具可用 [NativeScripts](../../../Tests/NativeScripts/README.md) 的配置，目标为 `GameSproutScriptBuild`。编译器和宿主使用同一架构、同一套 SDK 和相同的构建配置。命令在仓库根目录运行。
+
+```powershell
+cmake -S GameSprout/GPlayer -B "$work/check" `
+    "-DGAMESPROUT_TEST_REPLICATION_COMPILER=$compiler"
+cmake --build "$work/check" --config Release --target ServerHostingPackage
+ctest --test-dir "$work/check" -C Release -R '^Player\.FrameworkReplication$' --no-tests=error -V
+```
+
+指定工具才会注册 `Player.FrameworkReplication`。无需构建自定义多人客户端示例。测试控制器模拟 Hosting 的本机分配、就绪、心跳和停止，仅控制进程生命周期。测试中使用正式 Server、两个无窗口 Player、实际回环可靠 UDP 与脚本编译器生成的同一份项目 DLL。各进程在独立目录内启动。脚本分别见 [Rules](Replication/Rules.h) 和 [Display](Replication/Display.h)。
+
+Windows 分别占用默认回环地址 `127.0.0.1` 和指定地址 `127.0.0.2` 的游戏端口，核对两次 Server 都在就绪前上报 `bind/REPLICATION_BIND_FAILED` 并以退出码 1 结束。随后在同一游戏端口上区分两个回环地址。`127.0.0.1` 持续监听以检测误连，`127.0.0.2` 先拒绝连接，再启动真实 Server。首次失败须报告目标和套接字错误，第二次须收到首帧和准入确认，停服后连接中断并退出，全程没有连接到 `127.0.0.1` 的该端口。该用例不访问外网。
+
+`ServerFixture --replication` 在运行前生成场景，含相机、Hero，以及服务器初始化时会删除的作者子节点 StartupOnly。`check_replication.py` 仅在服务器工作目录写操作序号。客户端没有这个文件，两次入场都必须在首个回调看不到 StartupOnly。客户端首次收到的生命值分别是 100 和 90，之后两个客户端都要收到 80、70、60。验证每个进程的完整读数序列及退出码，详见[验收记录和故障定位](../../../../Documents/GameSproutFramework/Replication.md)。
+
+用于迭代时可向 [check_replication.py](check_replication.py) 传 `--logic` 指向由本夹具生成的 DLL，以替代 `--compiler`。正式验收应使用编译器路径，覆盖脚本生成、运行和传输。单独跑本测试时保留 `--no-tests=error`，以免遗漏编译器参数后空跑。
+
+### 真实 Hosting 分配与释放
+
+补充的 [Player.HostingReplication](check_replication_hosting.py) 会启动独立的 GFoundation，向本机 Hosting 申请服务器，再按分配结果启动两个无窗口 Player。两人都读到 100 且 Hosting 心跳报告两人在线后，服务器才开始扣血。服务端测试脚本只读步骤号，下一次固定更新把 `ReadState()` 的提交结果写入该实例的工作目录。客户端从网络复制后的 `State` 取值，没有服务端工作目录的路径。测试逐条比对两端输出和服务端提交记录，最后请求释放并确认 `Released`。
+
+沿用上一节编译器、工程和 SDK。`$hosting` 指向已初始化 GoEngine-Services 子模块的 GameSproutHosting 绝对目录，`$work` 是当前测试专用的绝对目录。使用同架构的 Go 和 CGO 工具链，在 GameSprout 根目录执行以下命令。
+
+```powershell
+$bundle = Join-Path $work "HostingTest"
+New-Item -ItemType Directory -Path $bundle
+go -C "$hosting/Deps/GoEngine-Services/GFoundation" build -mod=readonly -buildvcs=false -o "$bundle/GFoundation.exe" .
+go -C "$hosting" build -mod=readonly -buildvcs=false -buildmode=c-shared -o "$bundle/Hosting.dll" ./cmd/hosting
+go -C "$hosting" build -mod=readonly -buildvcs=false -o "$bundle/package-digest.exe" ./cmd/package-digest
+cmake -S GameSprout/GPlayer -B "$work/check" `
+    "-DGAMESPROUT_TEST_REPLICATION_COMPILER=$compiler" `
+    "-DGAMESPROUT_TEST_HOSTING_SOURCE=$hosting" "-DGAMESPROUT_TEST_HOSTING_BUNDLE=$bundle"
+cmake --build "$work/check" --config Release --target ServerHostingPackage
+ctest --test-dir "$work/check" -C Release -R '^Player\.(Hosting|Framework)Replication$' --no-tests=error -V
+```
+
+不指定两个 Hosting 参数时，普通构建无需检出 Hosting。测试使用外部仓库的 `tests/server_bundle.py` 管理独立进程，控制端口与游戏端口均限定在回环地址。若等待两人超时，先对照两个 `GS_CLIENT_CONNECTED`、同一实例 ID 和 Hosting 心跳，再检查 `RULE` 与 `VIEW`。验收后清理本次专用的构建目录和服务副本。
+
+## 本机多人客户端
+
+两个宿主都在注册 GameLogic、加载场景和调用 `BeginExecution` 之前设置当前 Runtime 的脚本执行域。普通 Player 使用 `Standalone`，同一世界执行规则和表现。Windows 和 macOS Player 的 `--multiplayer` 参数通过检查后使用 `Client`。专用 GameSproutServer 固定使用 `Server`。`--headless` 与发布清单中的 Headless 只决定窗口行为。设置失败立即停止启动。
+
+普通 Player 无需客户端导出。采用自定义 Host 时，项目的 GameLogic 动态库另行实现 [GameSproutHost::ClientHostAPI](../../Api/GameSproutHost/ClientHostApi.h)。编辑器等服务器就绪后，向每个独立 Player 进程传入完整启动参数。例如第 2 名玩家使用以下参数。
+
+```text
+GPlayer.exe --multiplayer --host=127.0.0.1 --port=18103 --transport=udp --instance=inst-1 --client-index=2 --headless
+```
+
+- 调用方使用独立的标准输入、输出管道。省略 `--headless` 时普通客户端包会创建带编号的游戏窗口。自定义 Host 仅允许 `127.0.0.1`，端口为 1 到 65535，传输协议为小写 udp 或 tcp，编号为从 1 开始的正整数。客户端不接收调度器凭据。
+- Player 启动场景和执行会话后进入项目 Start，每帧结束调用 Tick。由项目核验目标实例并完成连接。首次收到 Connected 才写入并刷新一行 `GS_CLIENT_CONNECTED 2 inst-1`。父进程应持续读取输出，按整行核对编号与实例 ID。进程存在或创建了窗口都不足以说明已经连接。
+- 向标准输入写入 `stop\n` 或关闭管道即可停止。关闭游戏窗口也会退出。项目报告 Failed 时退出码为 1，标准错误包含故障代码。每次进入 Start 后都在 EndExecution 前调用一次 Stop，包括启动失败或状态为空的情况。项目在 Stop 中释放客户端连接。
+
+续用上节的 `$work` 与 `$sdk`。两个测试的 GameLogic 分开构建，`Player.Multiplayer` 使用自己的临时发布目录，服务器与两个客户端使用同一份[多人示例 DLL](../Multiplayer)。
+
+```powershell
+cmake -S GameSprout/GPlayer/Tests/Multiplayer -B "$work/multi" -A ARM64 `
+    "-DGRUNTIME_BINARY_DIRECTORY=$sdk"
+cmake --build "$work/multi" --config Release --target PlayerMultiplayerFixture
+cmake -S GameSprout/GPlayer -B "$work/check" -A ARM64 `
+    "-DGAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC=$work/multi/Fixture/Release/GameLogic.dll"
+cmake --build "$work/check" --config Release --target ServerHostingPackage
+ctest --test-dir "$work/check" -C Release --output-on-failure -V
+```
+
+复测包括单机启动、非法参数、缺失入口、项目初始化失败和进程内 SDL 关闭事件。双客户端阶段检查错误实例、重复席位、服务器上报人数、分段停止指令和管道 EOF。离场后核对人数从 2 变为 1 再归零，随后复用席位并验证服务器失联时项目通知客户端退出。结束后核对测试进程已退出，清理独占构建目录。
+
+`Player.Multiplayer` 还用[执行域夹具](ScriptDomainFixture.cpp)在同一个对象上挂两种脚本，逐进程核对构造、初始化和释放次数。单机两种各一次，联机客户端只有 Client，专用服务器只有 Server。测试中专用服务器在脚本初始化后主动返回 `DOMAIN_PROBE_DONE` 并退出，以验证启动失败路径的释放。随后另一份多人示例 DLL 独立验证实际连接和心跳。
+
+## 验证可靠 UDP 上的输入、时钟和事件
+
+[LocalReplication](../../Replication/LocalReplication.cpp) 在现有游戏连接上调度全部消息。客户端只在准入后发普通移动输入、项目命令、请求和测时帧。服务端先发对象复制和玩家名册，接着发项目命令状态，再发事件、请求回执和测时帧。每次发送按连接最多取一批项目命令或一份命令状态，事件和请求回执各最多取 8 条。客户端单轮最多处理 8 条事件与回执，超出的留在原有序队列。关键帧入队失败会明确终止该连接，不能跳过后继续发送。测时拥塞时允许跳过一次，读数独立于 HUD。时间值与时效见 [玩家时间与远端姿态](../../../../Documents/GameSproutFramework/PlayerTime.md)。
+
+在打开服务器测试并配置 `GAMESPROUT_TEST_REPLICATION_COMPILER` 后，构建同版 Server、Player 和 ServerFixture。可以运行以下测试。
+
+```powershell
+ctest --test-dir "$work/check" -C Release -R '^Player\.ReliableTimeline$' --output-on-failure --no-tests=error -V
+```
+
+已有三件程序和脚本编译器时也可直接运行 [check_timeline.py](check_timeline.py)。Windows ARM64 示例沿用上述隔离构建路径。
+
+```powershell
+python -B -u GameSprout/GPlayer/Tests/Hosting/check_timeline.py `
+    --server "$work/check/ServerPackage/Release/GameSproutServer.exe" `
+    --player "$work/check/Release/GPlayer.exe" `
+    --fixture "$work/check/Tests/Hosting/Release/ServerFixture.exe" `
+    --compiler "$compiler"
+```
+
+该用例在临时目录编译 [Timeline](Timeline)，检查三个工作目录的 Runtime 与 GameLogic 摘要一致。控制器只管理进程。游戏链路使用同一条可靠 UDP 连接，测试代理只按时间排队和转发原始数据报，不解析或重建游戏内容。客户端的本地触发文件只决定测试何时按下和松开，无权写入状态或事件。
+
+| 进程 | 每方向数据报循环附加延时，单位毫秒 | 成功判据 |
+|---|---|---|
+| 客户端 1 | 8、17、11、23 | 读取服务器时钟和远端指定步姿态，按下松开顺序为 12，收到本席、广播和对象事件各一次 |
+| 客户端 2 | 32、55、41、37 | 与第一席独立，收到第二席私有事件，未收到第一席私有事件 |
+| 第二席重连 | 21、39、28、40 | 入席代次改变，重新取样和执行输入，只收到一次新私有事件 |
+
+每次完成入场、时钟和远端姿态就绪后，代理在每个方向各丢弃一个数据报，再复制一个数据报并延迟 3 毫秒转发副本。共验证 6 个实际丢包和 6 个额外副本。具体丢失的数据报可能是传输确认、测时或业务数据。输出为每个连接的丢失、复制及转发计数，以及服务器在处理该席输入时最近一次独立测得的 RTT，不能当作纯网络耗时。对指定业务消息重复和超时的确定性验证由 [Player.ReplicationAdmission](../ReplicationAdmission/AdmissionChecks.cpp) 负责。
+
+## 验证单机和联机业务请求
+
+沿用上面的 `$work/check`、`ServerHostingPackage` 和配套 Runtime。`$hosting` 指向含子模块的独立仓库。先准备支持 cgo 的 Go 工具链。`$bundle` 是本次独占的临时目录。已备好同版的三个 Hosting 产物时可跳过对应的构建。
+
+```powershell
+$hosting = (Resolve-Path "../GameSproutHosting").Path
+$bundle = (New-Item -ItemType Directory -Path "$work/service").FullName
+go -C "$hosting" build -mod=readonly -o "$bundle/package-digest.exe" ./cmd/package-digest
+go -C "$hosting/Deps/GoEngine-Services/GFoundation" build -mod=readonly -o "$bundle/GFoundation.exe" .
+go -C "$hosting" build -mod=readonly -buildmode=c-shared -o "$bundle/Hosting.dll" ./cmd/hosting
+$compiler = (Resolve-Path "Bin/Tools/GameSproutScriptBuild.exe").Path
+cmake -S GameSprout/GPlayer -B "$work/check" -A ARM64 `
+    "-DGAMESPROUT_TEST_REPLICATION_COMPILER=$compiler" `
+    "-DGAMESPROUT_TEST_HOSTING_SOURCE=$hosting" "-DGAMESPROUT_TEST_HOSTING_BUNDLE=$bundle"
+cmake --build "$work/check" --config Release --target ServerHostingPackage
+ctest --test-dir "$work/check" -C Release -R 'Player\.(StandaloneRequests|LocalRequests|HostingRequests)$' --no-tests=error --output-on-failure -V
+```
+
+测试单机和本地回环时，在独立的测试构建中只配置 `GAMESPROUT_TEST_REPLICATION_COMPILER`，不设置 Hosting 相关两项。编译器需要同版本的脚本模块和随 Editor 部署的 Clang。三个测试都使用正式编译器创建临时脚本工程，不改用户项目。
+
+- [Player.StandaloneRequests](StandaloneRequests/check_standalone.py) 仅运行一个无窗口 Player，逐行检查 120 帧内的 22 条脚本记录，包含三种回滚、抛异常后合法开门、同一票据重试、无处理器和停止时取消投递。
+- [Player.LocalRequests](check_requests.py) 使用回环 HTTP 测试控制器启动真实 Server 和三个无窗口 Player，共用下述开门断言。按真实心跳核对人数 2 → 3 → 2 → 3，验证席位复用。此项不覆盖外部 Hosting 的分配和释放。
+- [Player.HostingRequests](check_requests.py) 通过独立 Hosting 分配一个真实 Server，先连接两名玩家。测试驱动只投递客户端点击和服务端移动信号，客户端展示值只从属性读取。测试接受任意一端先开门，核对一次提交、两端各一次变化、第三人首值、2 号离开再加入及新连接复用请求序号。最终由 Hosting 报告 `Released`。
+- 立即 `Retry` 测试队列内合并。要检查请求到服后重放、等待对象确认时的 17 项往返、旧回执和每轮预算，另跑 [Player.ReplicationAdmission](../ReplicationAdmission/AdmissionChecks.cpp) 与 [Framework.RequestSession](../../../GameSproutFramework/Tests/RequestSessionChecks.cpp)。
+- `Player.ReplicationAdmission` 还通过回环连接核对服务端和客户端看到的复制目标、控制代次和角色。先让当前控制者成功调用一次，再暂扣第二个请求。服务器撤权并将同一对象重新授予同一玩家后再投递，预期返回 `Control required`，原处理器调用次数仍为一次。
+
+测试结束后检查各子进程退出。保留测试摘要，清理本次创建的临时工程、构建和服务产物。

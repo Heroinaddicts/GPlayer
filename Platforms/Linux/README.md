@@ -1,0 +1,59 @@
+# Linux 构建
+
+## Linux x64 托管服务器模板
+
+引擎开发者可在 Linux 或 WSL 里运行 [BuildServerTemplate.cmake](BuildServerTemplate.cmake)。脚本分别构建 Release 的 Runtime 和 GameSproutServer，两个目标都启用 `GAMESPROUT_SERVER_ONLY=ON`。构建和运行都无需图形设备、SDL、GRHI 动态库或 libcurl。
+
+准备 CMake 3.24 或更高版本、Ninja、GCC 13 和 GNU binutils。x86_64 构建机使用本机编译器，ARM64 构建机安装 `g++-x86-64-linux-gnu` 和 `binutils-x86-64-linux-gnu`。在仓库根目录执行以下命令，示例将缓存和模板放在两个独立目录。
+
+```sh
+work="$HOME/.cache/gamesprout-linux-server"
+export CMAKE_BUILD_PARALLEL_LEVEL=4
+cmake -DBUILD_DIRECTORY="$work/build" \
+    -DOUTPUT_DIRECTORY="$work/templates/linux-amd64" \
+    -P GameSprout/GPlayer/Platforms/Linux/BuildServerTemplate.cmake
+```
+
+首次配置由 GPhysics 下载并核对锁定的 Jolt 版本。已有同版源码时，在 `-P` 前增加 `-DFETCHCONTENT_SOURCE_DIR_GAMESPROUT_JOLT=/绝对路径/JoltPhysics`，该目录应包含 `Build/CMakeLists.txt`。切换工具链时使用独立缓存。
+
+脚本检查两个 ELF 的架构和动态依赖，去除符号后校验新服务器的复制模块版本，再写入指定模板目录并输出 SHA-256。目标目录可不存在、为空，或仅包含 `GameSproutServer` 和 `libGRuntime.so`。遇到符号链接、子目录或其他文件会停止，不清空目录。将两件产物一起放入 Windows 编辑器的 `Bin/ServerTemplate/linux-amd64/`。目标 Linux 机器需要相匹配的 glibc 与 libstdc++。
+
+### 服务器与项目脚本的版本校验
+
+[ServerMain.cpp](../../Server/ServerMain.cpp) 在全局作用域调用一次 `GSF_EMBED_REPLICATION_VERSION()`。Linux 服务器在只读 ELF 节 `.gsrepl` 中记录 [ReplicationApi.h](../../../GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h) 的 `ReplicationModuleVersion`。这一版本描述宿主与脚本间的本地二进制接口，与游戏连线握手和 Hosting 控制协议分别管理。
+
+[共享 CMake 函数](../../../Tools/LinuxReplicationVersion.cmake) 从同一份公开头读取版本。构建脚本在 `strip --strip-unneeded` 后用 GNU `readelf -SW` 定位唯一的已分配、只读且不可执行的 `PROGBITS` 节，并按文件偏移逐字节核对。节长必须为 19 字节，依次为 ASCII 前缀 `GSREPL:`、左侧补零至 10 位的十进制版本号、`!` 和一个 NUL。其他位置的同名字符串无效。模板不额外附带版本文件。
+
+更新时，原目录中的 x86-64 ELF 可以缺少标记。新服务器的标记缺失、重复、格式错误或与当前头文件不符时，构建在安装任一新文件前停止，原模板保持不变。此时检查本次构建采用的 Server 源码、Framework 头文件和工具脚本是否来自同一版本，重新构建模板与项目脚本。
+
+在仓库根目录可用以下命令运行[轻量校验](../../Tests/Hosting/check_server_template.py)。它在 Linux 临时目录中使用上述交叉工具链和真实安装脚本构建微型 ELF，覆盖异常标记拒绝、无标记旧目录重建和 SDK 升版，无需下载 Jolt 或启动游戏。
+
+```sh
+python3 -B GameSprout/GPlayer/Tests/Hosting/check_server_template.py
+```
+
+编辑器打包时另放入同架构的 `libGameLogic.so` 和 `Game/` 数据。Hosting 使用 `GameSproutServer --hosted` 传入启动上下文。服务端从实际可执行程序所在目录加载包，通过本机回环地址收发控制消息。Framework 默认监听本机回环，受信调试网络可由控制器通过 `--direct-ipv4=<本机 IPv4 地址>` 指定本机网卡，使用明文可靠 UDP 直连。详细约定与独立复测命令见[后台测试](../../Tests/Hosting/README.md)。
+
+## macOS 通过 Lima 导出 Linux Player
+
+macOS Editor 通过 Lima 的 Linux 虚拟机构建目标 ELF。产物架构随 Linux 构建机，可用 ARM64 或 x86_64。默认实例名是 `gamesprout-linux`。使用 Homebrew 安装 Lima 后，启动并配置 Ubuntu 构建机。
+
+```sh
+limactl start --name=gamesprout-linux --vm-type=vz --mount-none --cpus=4 --memory=6 --disk=20 --containerd=none template:ubuntu-24.04
+limactl shell --workdir=/ gamesprout-linux -- sudo apt-get update
+limactl shell --workdir=/ gamesprout-linux -- sudo apt-get install -y build-essential cmake ninja-build clang pkg-config rsync libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev libvulkan1 mesa-vulkan-drivers xvfb xauth
+```
+
+在 Editor 中切换到 **Linux** 或 **Linux Server** 后构建 `.tar.gz`。解压后运行 `./GPlayer`。Linux Server 使用同一套 Runtime 和 GameLogic，以无窗口模式启动。Linux 图形版需要 Vulkan 和桌面会话。在无桌面的构建机中，Build And Run 通过 Xvfb 启动，画面留在虚拟显示器里。Exporter 确认首帧后即返回。它输出 Linux VM 中的进程 PID 和日志路径，可在 VM 中向 PID 发出 TERM 关闭预览。
+
+如需指定构建机，在工程的 `UserSettings/PlayerExport.json` 中填写本机选项。示例中 `SDLSource` 为源码绝对路径，Linux 三个可选项都用字符串。省略 `preview-frames` 后预览持续运行。
+
+```json
+{
+  "Version": 1,
+  "SDLSource": "/Users/me/sdk/SDL",
+  "Linux": { "lima": "/opt/homebrew/bin/limactl", "instance": "gamesprout-linux", "preview-frames": "60" }
+}
+```
+
+单独运行脚本时将 `--sdl-source /absolute/SDL`、`--lima /absolute/limactl`、`--instance gamesprout-linux`、`--preview-frames 60` 放在 `build` 前。Linux VM 内的构建缓存保存在 `~/.cache/gamesprout-linux-player`，工程资源只传输到当次任务的临时目录。
