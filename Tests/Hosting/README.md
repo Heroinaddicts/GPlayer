@@ -121,7 +121,7 @@ cmake -S GameSprout/GPlayer -B "$work/check" -A ARM64 `
     -DGAMESPROUT_TEST_SERVER=ON `
     "-DGAMESPROUT_SERVER_TEST_GAMELOGIC=$work/project/Fixture/Release/GameLogic.dll"
 cmake --build "$work/check" --config Release --target ServerHostingPackage
-ctest --test-dir "$work/check" -C Release -V
+ctest --test-dir "$work/check" -C Release --no-tests=error -V
 ```
 
 测试包位于 `$work/check/ServerPackage/Release`。测试覆盖场景启动、错误清单、DLL 缺失与导出错误、绑定失败、主循环进度、慢启动、控制回执重试、拒绝旧代次、接入、排空、租约失效和端口重用。`Server.Hosting` 在首条一人心跳收到 HTTP 503 后让玩家离开，校验重试保留原人数、随后独立上报零人、重新入场后恢复 5 秒周期。`Player.Multiplayer` 分别核对两个客户端的入场、逐个退出和席位复用。真正的 Hosting 服务联调还需要独立验证进程归属和回收。完成后确认进程已退出，仅清理本次独占的 `$work`。

@@ -6,10 +6,12 @@
 $build = Join-Path $env:TEMP ('PlayerReliableUdp-' + [guid]::NewGuid().ToString('N'))
 cmake -S GameSprout/GPlayer/Tests/ReliableUdp -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build $build --parallel 6
-ctest --test-dir $build --output-on-failure -V
+ctest --test-dir $build --no-tests=error --output-on-failure -V
 ```
 
-测试直接链接 Foundation::StandaloneNet 和生产版 ReliableUdpLink.cpp。无需启动游戏、载入场景或连接外部主机。服务端使用系统分配的临时端口，Endpoints 会短暂验证显式 `0.0.0.0` 绑定，所有主动连接都指向本机回环。运行后核对并清理自建构建目录。
+[独立工程](CMakeLists.txt)注册下表八个 `Player.ReliableUdp.*` 用例，直接链接 `Foundation::StandaloneNet` 和生产版 [ReliableUdpLink.cpp](../../Replication/ReliableUdpLink.cpp)。无需启动游戏、载入场景或连接外部主机。服务端使用系统分配的临时端口，Endpoints 会短暂验证显式 `0.0.0.0` 绑定，所有主动连接都指向本机回环。运行后核对并清理自建构建目录。
+
+本套件验证传输和帧重组。连接建立后还须由[内置复制宿主](../../Replication/LocalReplication.cpp)核对实例、场景、物理后端和席位，完成首帧确认。游戏入场结果见[宿主联调](../Hosting/README.md#启动时选择物理后端)。
 
 ## 交接与边界
 
