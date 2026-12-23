@@ -323,20 +323,52 @@ class LossyRoute:
                 heapq.heappush(pending, (due + .003, order, direction, target, data))
 
 
+def check_views(client, stages):
+    """Require every committed view in order, including the complete first view."""
+    views = [line.removeprefix("VIEW ") for line in client.lines if line.startswith("VIEW ")]
+    assert views[:1] == stages[:1], (client.name, "initial VIEW", stages, views)
+    cursor = 1
+    for previous, target in zip(stages, stages[1:]):
+        # A live page can end between the root and its descendants. Health
+        # and owner-visible Gold belong to one root projection and never split.
+        old_vitals, old_tree = previous.rsplit(" ", 1)
+        vitals, tree = target.rsplit(" ", 1)
+        if old_vitals != vitals and old_tree != tree and cursor < len(views):
+            if views[cursor] in (f"{vitals} {old_tree}", f"{old_vitals} {tree}"):
+                cursor += 1
+        assert views[cursor:cursor + 1] == [target], (client.name, "VIEW", target, cursor, views)
+        cursor += 1
+    assert cursor == len(views), (client.name, "unexpected VIEW", stages, views)
+
+
 def check_updates(a, b, step, *, late_join):
+    a_views = ["100 -1 0", "90 17 1"]
+    b_views = ["90 -1 1"] if late_join else ["100 -1 0", "90 -1 1"]
+
+    def verify():
+        for client, stages in ((a, a_views), (b, b_views)):
+            client.expect("VIEW " + stages[-1])
+            check_views(client, stages)
+
+    verify()
     step(2, "80 17 2")
-    a.expect("VIEW 80 17 2")
-    b.expect("VIEW 80 -1 2")
+    a_views.append("80 17 2")
+    b_views.append("80 -1 2")
+    verify()
     step(3, "80 17 2")  # All three attempted changes rejected.
+    verify()
     step(4, "80 25 2")
-    a.expect("VIEW 80 -1 3")
-    b.expect("VIEW 80 25 3")
+    a_views.append("80 -1 3")
+    b_views.append("80 25 3")
+    verify()
     step(5, "70 25 2")
-    for client in (a, b):
-        client.expect("VIEW 70 -1 1")
+    a_views.append("70 -1 1")
+    b_views.append("70 -1 1")
+    verify()
     step(6, "60 25 2")  # Pure attribute delta without any object tree edit.
-    for client in (a, b):
-        client.expect("VIEW 60 -1 1")
+    a_views.append("60 -1 1")
+    b_views.append("60 -1 1")
+    verify()
     for client in (a, b):
         client.child.stdin.write(b"stop\n")
         client.child.stdin.flush()
@@ -347,9 +379,8 @@ def check_updates(a, b, step, *, late_join):
         assert not any(line.startswith("GS_CLIENT_SYNC_PROGRESS ") for line in client.lines[connected:])
     a.check("INITIAL ", ["100 1"])
     b.check("INITIAL ", ["90 1" if late_join else "100 1"])
-    a.check("VIEW ", ["100 -1 0", "90 17 1", "80 17 2", "80 -1 3", "70 -1 1", "60 -1 1"])
-    first = [] if late_join else ["100 -1 0"]
-    b.check("VIEW ", first + ["90 -1 1", "80 -1 2", "80 25 3", "70 -1 1", "60 -1 1"])
+    check_views(a, a_views)
+    check_views(b, b_views)
 
 
 @contextmanager
@@ -412,9 +443,11 @@ def physics_backends(root, server, players):
             wrong = launch_client(stack, players, 1, port, "inst-1", LOOPBACK,
                                   options=["--physics-backend=" + other])
             wrong.finish(1)
-            wrong.check("PhysicsBackend=", [other])
-            wrong.check("GS_CLIENT_CONNECTED ", [])
-            wrong.check("INITIAL ", [])
+            # A rejected hello never reaches resource installation or the
+            # ApplyProjectSettings call that activates and reports physics.
+            for prefix in ("PhysicsBackend=", "GS_CLIENT_SYNC_PROGRESS ", "GS_CLIENT_CONNECTED ",
+                           "INITIAL ", "VIEW ", "RULE ", "STALE "):
+                wrong.check(prefix, [])
             assert any("PHYSICS_BACKEND_MISMATCH" in line for line in wrong.lines), wrong.lines
             count(0)
             clients = []
