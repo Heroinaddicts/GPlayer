@@ -656,7 +656,7 @@ struct LocalReplicationClient::Impl {
     // Close and discard the old world before opening a short, independent
     // inquiry. No login, application callback or implicit reconnect occurs.
     bool CheckDisconnect(std::string& error) {
-        if (!Lost) TransportAlive(error); // Resume can retire the peer synchronously.
+        if (!Lost) TransportAlive(error); // An allocation failure in Resume can retire the peer.
         Stop();
         if (!Lost || !Connection || !Channel.ConnectDirect(Host, Port)) return false;
         OriginalError = std::exchange(error, {});

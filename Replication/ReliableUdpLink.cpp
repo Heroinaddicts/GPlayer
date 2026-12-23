@@ -196,8 +196,8 @@ struct ReliableUdpLink::State final : Foundation::IReliableUdpServer {
     bool Restore(Peer& peer) {
         const auto id = peer.Id;
         peer.ReleaseCredit();
-        // Resume dispatches synchronously. A malformed fragment or terminal
-        // callback can retire this peer before the call returns.
+        // Publishing a held frame can fail allocation and retire the peer.
+        // Foundation dispatches subsequent fragments only during Pump.
         auto* current = Find(id);
         if (!current) return false;
         current->Restoring = current->Blocked || !current->Deferred.empty();
@@ -205,7 +205,7 @@ struct ReliableUdpLink::State final : Foundation::IReliableUdpServer {
         return true;
     }
     // Remember a key, never a cursor into an erased target. Only Collect
-    // erases nodes and it runs after this round, including synchronous Resume.
+    // erases nodes and it runs after this round.
     template<class Visit>
     void Rotate(std::uint32_t& first, Visit visit) {
         auto it = Peers.lower_bound(first);

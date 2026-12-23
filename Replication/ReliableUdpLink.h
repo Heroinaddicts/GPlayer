@@ -55,9 +55,11 @@ public:
     // Non-reserving probe. Leave half the per-peer queue for control and
     // replication traffic. Send still checks the full transport budget.
     bool CanQueueGameplay(std::uint32_t peer, std::size_t frameBytes) const noexcept;
-    // Pause only this peer's receive delivery. Pump keeps sending and driving
-    // the transport. Resume synchronously restores complete queued frames for
-    // Poll. If shared credit runs out, later drains or pumps continue in order.
+    // Call on the link's owner thread. Pause holds this peer's receive
+    // delivery while Pump keeps sending and driving the transport. Resume
+    // republishes frames already assembled here as shared credit permits.
+    // Poll or Pump can retry those frames. Messages buffered in Foundation
+    // require Pump to dispatch, even if no new traffic arrives.
     bool Pause(std::uint32_t peer);
     bool Resume(std::uint32_t peer);
     bool IsPaused(std::uint32_t peer) const noexcept;

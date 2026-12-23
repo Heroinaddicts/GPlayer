@@ -247,6 +247,11 @@ void Pause() {
     REQUIRE(!server.IsPaused(paused) && !server.Resume(paused));
 }
 
+// Drain published events first. Only the receiving link is driven here.
+void Receive(Link& link, Event& event) {
+    if (!link.Poll(event)) Wait([&] { link.Pump(); return link.Poll(event); });
+}
+
 void ResumeBatch() {
     Pair pair;
     auto& link = pair.Server;
@@ -267,32 +272,48 @@ void ResumeBatch() {
     };
     for (int i = 0; i < 32; ++i) reverse();
     REQUIRE(link.Resume(id));
-    // No Pump between Resume and Poll. Reassembled frames precede any new
-    // messages, including after a second pause with an unread event batch.
-    REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Peer == id && e.Data == split);
+    REQUIRE(!link.Poll(e)); // Foundation has not dispatched the fragments yet.
+    // Pump only the receiver. Pause before polling so the complete frame
+    // must come from GPlayer's deferred queue on the next Resume.
+    Wait([&] {
+        link.Pump();
+        REQUIRE(link.Pause(id) && !link.Poll(e));
+        REQUIRE(link.Resume(id));
+        return link.Poll(e);
+    });
+    REQUIRE(e.Type == Type::Frame && e.Peer == id && e.Data == split);
     REQUIRE(link.Pause(id));
     REQUIRE(from.Send(pair.AtClient, Bytes{77}));
     for (int i = 0; i < 8; ++i) reverse();
     REQUIRE(link.Resume(id));
-    for (std::uint8_t i = 0; i != 64; ++i)
-        REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Data == Bytes{i});
-    REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Data.empty());
-    REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Data == Bytes{77});
+    // The Pump that completed the split frame could publish only a prefix
+    // of the short frames. Later batches need no more application sends.
+    std::uint8_t received = 0;
+    for (; received < 64 && link.Poll(e); ++received)
+        REQUIRE(e.Type == Type::Frame && e.Peer == id && e.Data == Bytes{received});
+    REQUIRE(received < 64);
+    auto next = [&](const Bytes& expected) {
+        Receive(link, e);
+        REQUIRE(e.Type == Type::Frame && e.Peer == id && e.Data == expected);
+    };
+    for (; received < 64; ++received) next({received});
+    next({});
+    next({77});
     REQUIRE(!link.Poll(e));
 }
 
-void ResumeCredit() {
+void CheckResumeCredit(bool splitBlockedFrame) {
     // Each receive pipe fits its own batch. Together the three batches exceed
-    // shared event credit. Place a split frame exactly at the first refusal.
+    // shared event credit. Vary whether the first refused frame is complete.
     constexpr std::size_t peers = 3, count = 200;
-    constexpr auto splitAt = Link::MaxPendingEvents - 2 * count;
-    static_assert(splitAt > 0 && splitAt < count);
+    constexpr auto blockedAt = Link::MaxPendingEvents - 2 * count;
+    static_assert(blockedAt > 0 && blockedAt < count);
     Link server;
     REQUIRE(server.Listen(0, peers));
     std::array<Link, peers> clients;
     std::array<std::uint32_t, peers> ids{};
-    const auto make = [](std::size_t i, std::size_t n) {
-        if (n == splitAt) return Payload(65537, static_cast<unsigned>(i));
+    const auto make = [=](std::size_t i, std::size_t n) {
+        if (splitBlockedFrame && n == blockedAt) return Payload(65537, static_cast<unsigned>(i));
         return Bytes{static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(n)};
     };
     Event e;
@@ -315,17 +336,30 @@ void ResumeCredit() {
         }
         REQUIRE(!server.Poll(e));
     }
-    for (const auto id : ids) REQUIRE(server.Resume(id));
-    // Pause again while the third peer has both already published messages
-    // and a held fragment. It must recover in order without another Pump.
+    // Stage one peer at a time without polling. Allow a Pump per message
+    // (including the extra fragment) without assuming a full dispatch batch.
+    for (const auto id : ids) {
+        REQUIRE(server.Resume(id));
+        for (std::size_t n = 0; n <= count; ++n) server.Pump();
+    }
+    // Re-pause with 112 unread frames and one held frame on the third peer.
+    // Once all 512 slots drain, Poll can finish a complete held frame locally.
+    // A missing fragment and all later messages still need Foundation Update.
     REQUIRE(server.Pause(ids.back()) && server.Resume(ids.back()));
-    for (std::size_t i = 0; i < peers; ++i) {
-        for (std::size_t n = 0; n < count; ++n) {
-            REQUIRE(server.Poll(e));
-            REQUIRE(e.Type == Type::Frame && e.Peer == ids[i] && e.Data == make(i, n));
-        }
+    const auto local = Link::MaxPendingEvents + (splitBlockedFrame ? 0 : 1);
+    for (std::size_t index = 0; index < peers * count; ++index) {
+        if (index == local) REQUIRE(!server.Poll(e));
+        if (index < local) REQUIRE(server.Poll(e));
+        else Receive(server, e);
+        const auto i = index / count;
+        REQUIRE(e.Type == Type::Frame && e.Peer == ids[i] && e.Data == make(i, index % count));
     }
     REQUIRE(!server.Poll(e));
+}
+
+void ResumeCredit() {
+    CheckResumeCredit(true);
+    CheckResumeCredit(false);
 }
 
 void Lifetime() {
@@ -441,16 +475,19 @@ void ResumeDrop() {
     Bytes first(65536, 0);
     first[1] = 1;
     write(std::move(first));
-    write({0,1,0,0,0,0,255,255,42}); // Offset gap during synchronous reassembly.
+    write({0,1,0,0,0,0,255,255,42}); // Offset gap in the second fragment.
     for (std::size_t i = 1; i <= 32; ++i) {
         REQUIRE(server.Send(id, Bytes{5}));
         Wait([&] { server.Pump(); net.Update(); return remote.Messages.size() == i; });
         REQUIRE(!server.Poll(e));
     }
-    REQUIRE(!server.Resume(id) && server.LastError().find("fragment") != std::string::npos);
-    REQUIRE(server.Poll(e) && e.Peer == id && e.Type == Type::Frame && e.Data == Bytes{42});
-    REQUIRE(server.Poll(e) && e.Peer == id && e.Type == Type::Disconnected);
-    REQUIRE(e.Error == server.LastError() && !server.IsPaused(id));
+    REQUIRE(server.Resume(id) && server.LastError().empty() && !server.IsPaused(id));
+    REQUIRE(!server.Poll(e));
+    Receive(server, e);
+    REQUIRE(e.Peer == id && e.Type == Type::Frame && e.Data == Bytes{42});
+    Receive(server, e);
+    REQUIRE(e.Peer == id && e.Type == Type::Disconnected);
+    REQUIRE(e.Error.find("fragment") != std::string::npos && !server.IsPaused(id));
     server.Disconnect(id);
     Wait([&] { server.Pump(); net.Update(); return remote.Closed; });
     REQUIRE(!server.Poll(e) && !server.Resume(id) && !server.Send(id, {}));
