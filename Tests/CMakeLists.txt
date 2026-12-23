@@ -12,7 +12,24 @@ target_compile_definitions(PlayerProjectSettingsChecks PRIVATE
 
 enable_testing()
 add_test(NAME Player.ProjectSettings COMMAND PlayerProjectSettingsChecks)
+add_test(NAME Player.PrefabPaths COMMAND PlayerProjectSettingsChecks --prefab-paths)
 set_tests_properties(Player.ProjectSettings PROPERTIES TIMEOUT 30)
+
+if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(NOT TARGET Foundation::StandaloneTask)
+        include("${CMAKE_CURRENT_LIST_DIR}/../../Foundation/StandaloneTask/StandaloneTask.cmake")
+    endif()
+    add_executable(PlayerJoinResourcesChecks PlayerJoinResourcesChecks.cpp
+        ../Client/JoinResources.cpp ../PlayerPackage.cpp)
+    target_include_directories(PlayerJoinResourcesChecks PRIVATE ..)
+    target_link_libraries(PlayerJoinResourcesChecks PRIVATE ObjectDocument::ObjectDocument
+        PreparedResources::PreparedResources GRuntime::GRuntimeApi Foundation::StandaloneTask)
+    foreach(scenario IN ITEMS Resident Failure Cancel)
+        add_test(NAME Player.JoinResources.${scenario} COMMAND PlayerJoinResourcesChecks
+            "$<TARGET_FILE_DIR:GRuntime::GRuntime>" ${scenario})
+        set_tests_properties(Player.JoinResources.${scenario} PROPERTIES TIMEOUT 35)
+    endforeach()
+endif()
 
 add_executable(PlayerPhysicsLaunchChecks PhysicsLaunchChecks.cpp)
 target_link_libraries(PlayerPhysicsLaunchChecks PRIVATE GameSproutHost::Api)

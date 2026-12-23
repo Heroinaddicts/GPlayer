@@ -36,6 +36,7 @@ inline void WriteStartupScene(const std::filesystem::path& directory, bool headl
     scene["Size"] = Json::UInt64(bytes.size());
     scene["Descriptor"]["Format"] = envelope["Format"];
     scene["Descriptor"]["Encoding"] = "BinaryValueLE1";
+    if (!headless) scene["Dependencies"] = Json::Value(Json::arrayValue);
     manifest["Artifacts"].append(scene);
     Write(directory / "Player.json", PreparedResources::JsonText(manifest));
 }

@@ -2,15 +2,57 @@
 
 #include "PreparedResourceProvider.h"
 #include "SceneDocument.h"
+#include <functional>
+#include <memory>
 #include <optional>
+#include <set>
+#include <span>
 
 namespace GPlayer {
 class Package final : public PreparedResources::ResourceProvider {
+    using Key = PreparedResources::ResidentKey;
+    struct Entry {
+        eAssetType Type;
+        std::uint64_t Size;
+        Json::Value Descriptor;
+        std::vector<Key> Dependencies;
+    };
+    struct Catalog {
+        std::filesystem::path Directory;
+        std::map<Key, Entry> Artifacts;
+    };
+
 public:
     bool Open(const std::filesystem::path& directory, std::string& error);
+    bool ReadProjectSettings(GRuntime::RuntimeProjectSettings& out, std::string& error,
+        std::optional<GRuntime::PhysicsBackend> backend = {}) const;
     bool LoadProjectSettings(GRuntime::IGRuntime&, std::string& error,
         std::optional<GRuntime::PhysicsBackend> backend = {}) const;
+    static bool ApplyProjectSettings(GRuntime::IGRuntime&, const GRuntime::RuntimeProjectSettings&, std::string& error);
+
+    // Each connection owns a read session. Only the worker touches Planned.
+    // Its immutable catalog remains valid even when the host cancels or reopens.
+    class ReadSession {
+    public:
+        // Owner thread between loads; a planner task never runs concurrently.
+        bool Contains(const GRuntime::ResourceReference& ref) const {
+            return Planned.contains({PreparedResources::CanonicalGuid(ref.Guid), ref.LocalID});
+        }
+        bool PrepareReadPlan(std::span<const GRuntime::ResourceReference> roots,
+            PreparedResources::ReadPlan& plan, const std::function<bool()>& cancelled, std::string& error);
+    private:
+        friend class Package;
+        std::shared_ptr<const Catalog> Source;
+        std::set<Key> Planned;
+    };
+    // Owner thread only. While joining, disk access is exclusive to the task
+    // pipeline. Unknown or unprepared requests fail without a file fallback.
+    std::shared_ptr<ReadSession> BeginJoin();
+    bool InstallResidentResources(const ReadSession&, PreparedResources::ResidentResources&&, std::string& error);
+    void CancelJoin(const ReadSession&) noexcept;
     bool LoadFirstScene(GRuntime::IGRuntime&, GRuntime::IScene*&, std::string& error);
+    bool ResolvePrefabPath(const std::string& path, GRuntime::ResourceReference& out,
+        std::string& error) const override;
     GRuntime::ResourceReference FirstSceneReference() const {
         if (_Scenes.empty()) return {};
         return {_Scenes.front().first, _Scenes.front().second};
@@ -20,18 +62,14 @@ public:
     std::uint64_t GetRevision() const override { return 1; }
 
 private:
-    using Key = std::pair<std::string, std::uint64_t>;
-    struct Entry {
-        eAssetType Type;
-        std::uint64_t Size;
-        Json::Value Descriptor;
-    };
-    static bool ReadKey(const Json::Value&, Key&);
     bool LocateArtifact(const GRuntime::ResourceReference&, eAssetType, Artifact&, std::string&) override;
     bool IsMissing(const GRuntime::ResourceReference&) override;
 
-    std::filesystem::path _Directory;
-    std::map<Key, Entry> _Artifacts;
+    std::shared_ptr<const Catalog> _Catalog = std::make_shared<Catalog>();
+    std::shared_ptr<ReadSession> _Joining;
+    bool _ResidentOnly = false;
+    PreparedResources::ResidentResources _Resident;
+    std::map<std::string, GRuntime::ResourceReference> _Prefabs;
     std::vector<Key> _Scenes;
     bool _GameLogic = false;
     bool _Headless = false;

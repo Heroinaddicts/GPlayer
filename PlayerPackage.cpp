@@ -1,4 +1,6 @@
 #include "PlayerPackage.h"
+#include "PreparedArtifactDependencies.h"
+#include "RuntimeBuiltinResources.h"
 #include "PreparedProjectSettings.h"
 #include "ValueBinary.h"
 #include <iostream>
@@ -34,15 +36,6 @@ bool ReadTextFile(const std::filesystem::path& path, std::string& text, std::str
 }
 }
 
-bool Package::ReadKey(const Json::Value& value, Key& key) {
-    if (!value.isObject() || !value["Guid"].isString() || !value["LocalID"].isUInt64()) return false;
-    const auto guid = value["Guid"].asString();
-    const auto localID = value["LocalID"].asUInt64();
-    if (!PreparedResources::ValidGuid(guid) || !localID) return false;
-    key = {PreparedResources::CanonicalGuid(guid), localID};
-    return true;
-}
-
 bool Package::Open(const std::filesystem::path& directory, std::string& error) {
     std::string text;
     if (!ReadTextFile(directory / "Player.json", text, error)) return false;
@@ -57,26 +50,50 @@ bool Package::Open(const std::filesystem::path& directory, std::string& error) {
         error = "Player.json requires a boolean Headless field";
         return false;
     }
-    std::map<Key, Entry> artifacts;
+    auto catalog = std::make_shared<Catalog>();
+    catalog->Directory = directory;
+    auto& artifacts = catalog->Artifacts;
+    const bool headless = manifest["Headless"].asBool();
+    if (!PreparedResources::ValidateArtifactDependencies(manifest["Artifacts"], headless, error)) return false;
+    std::map<std::string, GRuntime::ResourceReference> prefabs;
     for (const auto& entry : manifest["Artifacts"]) {
         Key key;
-        if (!ReadKey(entry, key) || !entry["Type"].isUInt() || entry["Type"].asUInt() > UINT16_MAX ||
+        if (!PreparedResources::ArtifactKey(entry, key) || !entry["Type"].isUInt() || entry["Type"].asUInt() > UINT16_MAX ||
             !entry["DataVersion"].isUInt() || !entry["Size"].isUInt64() || !entry["Descriptor"].isObject()) {
             error = "Invalid Player artifact record";
             return false;
         }
         const auto type = static_cast<eAssetType>(entry["Type"].asUInt());
-        if (type == eAssetType::Unknown || entry["DataVersion"].asUInt() != PreparedResources::CurrentDataVersion(type) ||
-            !artifacts.emplace(key, Entry{type, entry["Size"].asUInt64(), entry["Descriptor"]}).second) {
-            error = "Unsupported or duplicate Player artifact: " + PreparedResources::ArtifactFilename(key.first, key.second);
+        if (type == eAssetType::Unknown || entry["DataVersion"].asUInt() != PreparedResources::CurrentDataVersion(type)) {
+            error = "Unsupported Player artifact: " + PreparedResources::ArtifactFilename(key.first, key.second);
             return false;
+        }
+        Entry artifact{type, entry["Size"].asUInt64(), entry["Descriptor"], {}};
+        if (!headless) {
+            const auto& edges = entry["Dependencies"];
+            artifact.Dependencies.reserve(edges.size());
+            for (const auto& edge : edges)
+                PreparedResources::ArtifactKey(edge, artifact.Dependencies.emplace_back());
+        }
+        artifacts.emplace(key, std::move(artifact));
+        if (type == eAssetType::Prefab) {
+            const auto& path = entry["SourcePath"];
+            if (!path.isString() || !GRuntime::IsValidPrefabPath(path.asString())) {
+                error = "Missing or invalid Player.json Prefab SourcePath: " +
+                    PreparedResources::ArtifactFilename(key.first, key.second);
+                return false;
+            }
+            if (!prefabs.emplace(path.asString(), GRuntime::ResourceReference{key.first, key.second}).second) {
+                error = "Duplicate Player.json Prefab SourcePath: " + path.asString();
+                return false;
+            }
         }
     }
     std::vector<Key> scenes;
     std::set<Key> uniqueScenes;
     for (const auto& entry : manifest["Scenes"]) {
         Key key;
-        if (!ReadKey(entry, key) || !uniqueScenes.insert(key).second) {
+        if (!PreparedResources::ArtifactKey(entry, key) || !uniqueScenes.insert(key).second) {
             error = "Invalid or duplicate Player scene";
             return false;
         }
@@ -87,22 +104,119 @@ bool Package::Open(const std::filesystem::path& directory, std::string& error) {
         }
         scenes.push_back(std::move(key));
     }
-    _Directory = directory;
-    _Artifacts = std::move(artifacts);
+    _Joining.reset();
+    _ResidentOnly = false;
+    _Resident.clear();
+    _Catalog = std::move(catalog);
+    _Prefabs = std::move(prefabs);
     _Scenes = std::move(scenes);
     _GameLogic = manifest["GameLogic"].asBool();
-    _Headless = manifest["Headless"].asBool();
+    _Headless = headless;
     return true;
+}
+
+bool Package::ResolvePrefabPath(const std::string& path, GRuntime::ResourceReference& out, std::string& error) const {
+    out = {};
+    if (!GRuntime::IsValidPrefabPath(path)) {
+        error = "Invalid Assets-relative Prefab path: " + path;
+        return false;
+    }
+    const auto found = _Prefabs.find(path);
+    if (found == _Prefabs.end()) {
+        error = "Prefab is missing from Player.json: " + path;
+        return false;
+    }
+    out = found->second;
+    error.clear();
+    return true;
+}
+
+std::shared_ptr<Package::ReadSession> Package::BeginJoin() {
+    auto session = std::make_shared<ReadSession>();
+    session->Source = _Catalog;
+    _Joining = session;
+    _Resident.clear();
+    _ResidentOnly = true;
+    return session;
+}
+
+bool Package::ReadSession::PrepareReadPlan(std::span<const GRuntime::ResourceReference> roots,
+        PreparedResources::ReadPlan& plan, const std::function<bool()>& cancelled, std::string& error) {
+    plan.Entries.clear();
+    if (!Source) { error = "No catalog for prepared read"; return false; }
+    std::vector<const Key*> queue;
+    const auto schedule = [&](const Key& key) {
+        if (auto [it, added] = Planned.insert(key); added) queue.push_back(&*it);
+    };
+    for (const auto& root : roots) {
+        if (cancelled && cancelled()) { error = "Cancelled local resource plan"; return false; }
+        if (GRuntime::GetBuiltinMeshName(root)) continue;
+        schedule({PreparedResources::CanonicalGuid(root.Guid), root.LocalID});
+    }
+    // Planned keys live in a set, so queue pointers survive insertions.
+    // An invalid plan permanently fails the join; retries start a fresh session.
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        if (cancelled && cancelled()) { error = "Cancelled local resource plan"; return false; }
+        const auto& key = *queue[i];
+        const auto found = Source->Artifacts.find(key);
+        const auto filename = PreparedResources::ArtifactFilename(key.first, key.second);
+        if (found == Source->Artifacts.end() || found->second.Type == eAssetType::Scene) {
+            error = "Missing or invalid local resource in Player.json: " + filename;
+            return false;
+        }
+        const auto& entry = found->second;
+        plan.Entries.push_back({{key.first, key.second}, entry.Type, PreparedResources::CurrentDataVersion(entry.Type),
+            entry.Size, Source->Directory / "Artifact" / filename, entry.Descriptor});
+        for (const auto& edge : entry.Dependencies) schedule(edge);
+    }
+    return true;
+}
+
+bool Package::InstallResidentResources(const ReadSession& session, PreparedResources::ResidentResources&& batch,
+                                       std::string& error) {
+    if (_Joining.get() != &session || session.Source != _Catalog ||
+        _Resident.size() + batch.size() != session.Planned.size()) {
+        error = "Stale or incomplete local resource batch";
+        return false;
+    }
+    for (const auto& [key, data] : batch) {
+        const auto found = _Catalog->Artifacts.find(key);
+        if (found == _Catalog->Artifacts.end() || !session.Planned.contains(key) || _Resident.contains(key) ||
+            data.Type != found->second.Type || data.DataVersion != PreparedResources::CurrentDataVersion(data.Type) ||
+            !data.Bytes || data.Bytes->size() != found->second.Size || data.Descriptor != found->second.Descriptor) {
+            error = "Invalid local resource batch entry: " + PreparedResources::ArtifactFilename(key.first, key.second);
+            return false;
+        }
+    }
+    _Resident.merge(batch);
+    return true;
+}
+
+void Package::CancelJoin(const ReadSession& session) noexcept {
+    if (_Joining.get() != &session) return;
+    _Joining.reset();
+    _Resident.clear();
 }
 
 bool Package::LocateArtifact(const GRuntime::ResourceReference& reference, eAssetType type,
     Artifact& artifact, std::string& error) {
-    const auto found = _Artifacts.find({PreparedResources::CanonicalGuid(reference.Guid), reference.LocalID});
-    if (found == _Artifacts.end() || found->second.Type != type) {
+    const Key key{PreparedResources::CanonicalGuid(reference.Guid), reference.LocalID};
+    if (_ResidentOnly) {
+        const auto found = _Resident.find(key);
+        if (found == _Resident.end() || found->second.Type != type) {
+            error = "Packaged resource not resident or wrong type: " + PreparedResources::ArtifactFilename(key.first, key.second);
+            return false;
+        }
+        const auto& data = found->second;
+        artifact = {{}, data.Bytes->size(), data.Descriptor, data.Bytes};
+        return true;
+    }
+    const auto found = _Catalog->Artifacts.find(key);
+    if (found == _Catalog->Artifacts.end() || found->second.Type != type) {
         error = "Packaged resource is missing or has the wrong type: " + reference.Guid + "_" + std::to_string(reference.LocalID);
         return false;
     }
-    const auto path = _Directory / "Artifact" / PreparedResources::ArtifactFilename(found->first.first, found->first.second);
+    const auto path = _Catalog->Directory / "Artifact" / PreparedResources::ArtifactFilename(found->first.first, found->first.second);
     std::error_code statusError;
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, statusError))) {
         error = "Packaged artifact is missing or is not a regular file: " + DisplayPath(path);
@@ -113,19 +227,32 @@ bool Package::LocateArtifact(const GRuntime::ResourceReference& reference, eAsse
 }
 
 bool Package::IsMissing(const GRuntime::ResourceReference& reference) {
+    if (GRuntime::IsBuiltinResource(reference)) return !GRuntime::GetBuiltinMeshName(reference);
     return PreparedResources::ValidGuid(reference.Guid) && reference.LocalID &&
-        !_Artifacts.contains({PreparedResources::CanonicalGuid(reference.Guid), reference.LocalID});
+        !_Catalog->Artifacts.contains({PreparedResources::CanonicalGuid(reference.Guid), reference.LocalID});
 }
 
-bool Package::LoadProjectSettings(GRuntime::IGRuntime& runtime, std::string& error,
+bool Package::ReadProjectSettings(GRuntime::RuntimeProjectSettings& out, std::string& error,
                                   std::optional<GRuntime::PhysicsBackend> backend) const {
-    const auto path = _Directory / "ProjectSettings.json";
+    const auto path = _Catalog->Directory / "ProjectSettings.json";
     std::string text;
     GRuntime::RuntimeProjectSettings settings;
     // Always validate the packaged document first. An override only affects
     // this Runtime and must never hide invalid data or rewrite the package.
     if (!ReadTextFile(path, text, error) || !ProjectSettingsFormat::Decode(text, settings, error)) return false;
     if (backend) settings.PhysicsBackend = *backend;
+    out = std::move(settings);
+    return true;
+}
+
+bool Package::LoadProjectSettings(GRuntime::IGRuntime& runtime, std::string& error,
+                                  std::optional<GRuntime::PhysicsBackend> backend) const {
+    GRuntime::RuntimeProjectSettings settings;
+    return ReadProjectSettings(settings, error, backend) && ApplyProjectSettings(runtime, settings, error);
+}
+
+bool Package::ApplyProjectSettings(GRuntime::IGRuntime& runtime, const GRuntime::RuntimeProjectSettings& settings,
+                                   std::string& error) {
     const auto selected = ProjectSettingsFormat::PhysicsBackendName(settings.PhysicsBackend);
     if (!runtime.SetProjectSettings(settings, error) ||
         runtime.GetProjectSettings().PhysicsBackend != settings.PhysicsBackend) {

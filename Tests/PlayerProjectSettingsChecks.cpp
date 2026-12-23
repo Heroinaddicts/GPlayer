@@ -28,12 +28,93 @@ struct TemporaryPackage {
 
 using PlayerFixture::Write;
 using PlayerFixture::WriteStartupScene;
+
+void CheckPrefabIndex(const fs::path& directory) {
+    const auto path = directory / "Player.json";
+    Json::Value manifest;
+    std::ifstream(path) >> manifest;
+    auto prefab = manifest["Artifacts"][0];
+    prefab["Guid"] = "B00112233445566778899AABBCCDDEEF";
+    prefab["LocalID"] = 42;
+    prefab["Type"] = static_cast<unsigned>(eAssetType::Prefab);
+    prefab["DataVersion"] = PreparedResources::CurrentDataVersion(eAssetType::Prefab);
+    auto& item = manifest["Artifacts"].append(prefab);
+    GPlayer::Package package;
+    std::string error;
+    const auto open = [&] {
+        Write(path, PreparedResources::JsonText(manifest));
+        error.clear();
+        return package.Open(directory, error);
+    };
+    item.removeMember("Dependencies");
+    Check(!open() && error.find("Dependencies") != std::string::npos, "Accepted absent dependency table");
+    item["Dependencies"] = Json::Value(Json::arrayValue);
+    Check(!open() && error.find("SourcePath") != std::string::npos, "Accepted a Prefab without SourcePath");
+    item["SourcePath"] = 1;
+    Check(!open() && error.find("SourcePath") != std::string::npos, "Accepted a numeric Prefab path");
+    for (const char* invalid : {"", "C:/Character.prefab", "/Character.prefab", "../a.prefab",
+                                "Prefabs/../a.prefab", "Prefabs//a.prefab", "Prefabs\\a.prefab", "a.scene"}) {
+        item["SourcePath"] = invalid;
+        Check(!open() && error.find("SourcePath") != std::string::npos, "Accepted invalid Prefab path");
+    }
+    constexpr auto source = "Prefabs/角色.prefab";
+    item["SourcePath"] = source;
+    Check(open(), error);
+    auto& edges = manifest["Artifacts"][0]["Dependencies"];
+    Json::Value target;
+    target["Guid"] = "b00112233445566778899aabbccddeef";
+    target["LocalID"] = 43;
+    edges.append(target);
+    Check(!open() && error.find("43") != std::string::npos, "Accepted unresolved dependency");
+    edges[0]["LocalID"] = 42;
+    Check(open(), error);
+    target["Guid"] = item["Guid"];
+    target["LocalID"] = 42;
+    edges.append(target);
+    Check(!open() && error.find("duplicate") != std::string::npos, "Accepted duplicate dependency");
+    edges.clear();
+    target["Path"] = "invalid";
+    edges.append(target);
+    Check(!open() && !error.empty(), "Accepted dependency with a source path");
+    edges.clear();
+    Check(open(), error);
+    // No corresponding Prefab file exists. Resolve must use the in-memory manifest index.
+    GRuntime::ResourceReference reference;
+    Check(package.ResolvePrefabPath(source, reference, error) &&
+        reference.Guid == "b00112233445566778899aabbccddeef" && reference.LocalID == 42, "Wrong Prefab identity");
+    GRuntime::PrefabData data{{1}};
+    Check(!package.LoadPrefab(reference, data, error) && data.Bytes.empty() &&
+        error.find(PreparedResources::ArtifactFilename(reference.Guid, reference.LocalID)) != std::string::npos,
+        "Missing local Prefab did not report the failed artifact");
+    for (const char* invalid : {"prefabs/角色.prefab", "../角色.prefab", "Missing.prefab"}) {
+        error.clear();
+        reference = {"stale", 42};
+        Check(!package.ResolvePrefabPath(invalid, reference, error) && reference.Guid.empty() &&
+            !reference.LocalID && !error.empty(), "Failed lookup retained an old Prefab reference");
+    }
+    auto duplicate = item;
+    duplicate["Guid"] = "c00112233445566778899aabbccddeef";
+    manifest["Artifacts"].append(duplicate);
+    Check(!open() && error.find(source) != std::string::npos, "Accepted ambiguous Prefab path");
+    manifest["Artifacts"][2]["SourcePath"] = "prefabs/角色.prefab";
+    Check(open() && package.ResolvePrefabPath("prefabs/角色.prefab", reference, error) &&
+        reference.Guid == "c00112233445566778899aabbccddeef", "Prefab path matching ignored case");
+    WriteStartupScene(directory);
+    Check(package.Open(directory, error) && !package.ResolvePrefabPath(source, reference, error),
+        "Reopened package retained an obsolete Prefab path");
+    WriteStartupScene(directory, true);
+    Check(package.Open(directory, error) && package.Headless(), "Server requires a client dependency table");
+}
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
         TemporaryPackage fixture;
         WriteStartupScene(fixture.Directory);
+        if (argc == 2 && std::string_view(argv[1]) == "--prefab-paths") {
+            CheckPrefabIndex(fixture.Directory);
+            return 0;
+        }
         GPlayer::Package package;
         std::string error;
         Check(package.Open(fixture.Directory, error), error);
