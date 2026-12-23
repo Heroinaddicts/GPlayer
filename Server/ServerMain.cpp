@@ -7,6 +7,9 @@
 #include "Replication/GameLogicSymbol.h"
 #include <GameSproutFramework/ReplicationApi.h>
 #include "../../Tools/FrameTimingOptions.h"
+#if defined(_WIN32)
+#include "ServerStepWait.h"
+#endif
 #if defined(__APPLE__)
 #include "Platforms/macOS/GameLogic.h"
 #include <mach-o/dyld.h>
@@ -186,6 +189,9 @@ public:
         using Clock = std::chrono::steady_clock;
         constexpr float step = 1.0f / 60.0f;
         const auto interval = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
+#if defined(_WIN32)
+        GPlayer::ServerStepTimer timer;
+#endif
         auto next = Clock::now();
         std::uint64_t progress = 0;
         std::string error;
@@ -208,7 +214,11 @@ public:
             control.Report(progress, Initialized, Players);
             // Do not run unbounded catch-up bursts after a stall.
             next = std::max(next + interval, Clock::now());
+#if defined(_WIN32)
+            GPlayer::WaitForServerStep(timer, next);
+#else
             std::this_thread::sleep_until(next);
+#endif
         }
         if (Interrupted) throw Failure{"run", "INTERRUPTED"};
         return false;
