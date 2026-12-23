@@ -4,7 +4,7 @@ if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" OR NOT BUILD_DIRECTORY OR NOT OUT
     message(FATAL_ERROR "Run on Linux or WSL with -DBUILD_DIRECTORY=<cache> and -DOUTPUT_DIRECTORY=<template>")
 endif()
 get_filename_component(source "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
-include("${source}/Tools/LinuxReplicationVersion.cmake")
+include("${CMAKE_CURRENT_LIST_DIR}/CheckServerMarkers.cmake")
 cmake_path(ABSOLUTE_PATH BUILD_DIRECTORY NORMALIZE)
 cmake_path(ABSOLUTE_PATH OUTPUT_DIRECTORY NORMALIZE)
 cmake_path(IS_PREFIX OUTPUT_DIRECTORY "${BUILD_DIRECTORY}" NORMALIZE contains_cache)
@@ -18,35 +18,6 @@ function(check_elf path)
     if(NOT header MATCHES "^7f454c460201.*3e00$")
         message(FATAL_ERROR "Expected a little-endian x86-64 ELF: ${path}")
     endif()
-endfunction()
-
-function(check_server_marker path)
-    gamesprout_replication_marker("${source}/GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h" expected)
-    string(HEX "${expected}" expected_hex)
-    execute_process(COMMAND "${readelf}" -SW "${path}" OUTPUT_VARIABLE sections COMMAND_ERROR_IS_FATAL ANY)
-    # Only the named, allocated section is evidence of the local SDK contract.
-    # A matching byte sequence elsewhere in the executable does not count.
-    string(REGEX MATCHALL "\\[ *[0-9]+\\][ \t]+\\.gsrepl[ \t]+[^\n]*" entries "${sections}")
-    list(LENGTH entries count)
-    if(NOT count EQUAL 1)
-        message(FATAL_ERROR "Expected exactly one .gsrepl section after strip, found ${count}: ${path}")
-    endif()
-    # GNU readelf -SW columns after the section name are Type, Address,
-    # Offset, Size, EntrySize and Flags. Retained sections may also have R.
-    if(NOT entries MATCHES "\\.gsrepl +PROGBITS +[0-9a-fA-F]+ +([0-9a-fA-F]+) +([0-9a-fA-F]+) +[0-9a-fA-F]+ +([A-Za-z]+) +")
-        message(FATAL_ERROR "Invalid .gsrepl section header in ${path}: ${entries}")
-    endif()
-    math(EXPR offset "0x${CMAKE_MATCH_1}")
-    math(EXPR size "0x${CMAKE_MATCH_2}")
-    set(flags "${CMAKE_MATCH_3}")
-    if(NOT flags MATCHES "A" OR flags MATCHES "[WX]" OR NOT size EQUAL 19)
-        message(FATAL_ERROR "Expected a 19-byte read-only allocated .gsrepl section in ${path}: ${entries}")
-    endif()
-    file(READ "${path}" actual OFFSET ${offset} LIMIT ${size} HEX)
-    if(NOT actual STREQUAL "${expected_hex}00")
-        message(FATAL_ERROR "Incorrect .gsrepl marker in ${path}. Expected ${expected} followed by one NUL.")
-    endif()
-    message(STATUS "Verified GameSproutServer .gsrepl ${expected}")
 endfunction()
 
 function(check_template)
@@ -138,7 +109,7 @@ endforeach()
 
 # An existing template may predate the marker. Check only the candidate
 # executable, after stripping and before installing either output file.
-check_server_marker("${stage}/GameSproutServer")
+gamesprout_check_server_markers("${stage}/GameSproutServer" "${readelf}")
 check_template()
 file(MAKE_DIRECTORY "${OUTPUT_DIRECTORY}")
 foreach(name IN LISTS files)
