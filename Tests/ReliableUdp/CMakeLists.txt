@@ -3,16 +3,23 @@ project(PlayerReliableUdpChecks LANGUAGES C CXX)
 enable_testing()
 
 include("${CMAKE_CURRENT_LIST_DIR}/../../../Foundation/StandaloneNet/StandaloneNet.cmake")
-add_executable(PlayerReliableUdpChecks
-    ReliableUdpChecks.cpp
-    ../../Replication/ReliableUdpLink.cpp)
-target_include_directories(PlayerReliableUdpChecks PRIVATE ../../Replication)
-target_link_libraries(PlayerReliableUdpChecks PRIVATE Foundation::StandaloneNet)
-target_compile_features(PlayerReliableUdpChecks PRIVATE cxx_std_20)
+add_library(PlayerReliableUdpLink STATIC ../../Replication/ReliableUdpLink.cpp)
+target_include_directories(PlayerReliableUdpLink PUBLIC ../../Replication)
+target_link_libraries(PlayerReliableUdpLink PUBLIC Foundation::StandaloneNet)
+target_compile_features(PlayerReliableUdpLink PUBLIC cxx_std_20)
 if(MSVC)
-    target_compile_options(PlayerReliableUdpChecks PRIVATE /utf-8 /Zc:preprocessor)
+    target_compile_options(PlayerReliableUdpLink PUBLIC /utf-8 /Zc:preprocessor)
 endif()
-foreach(check IN ITEMS Endpoints Framing Backpressure Lifetime Capacity Replacement InvalidFragments TimelyClose)
+add_executable(PlayerReliableUdpChecks ReliableUdpChecks.cpp)
+target_link_libraries(PlayerReliableUdpChecks PRIVATE PlayerReliableUdpLink)
+foreach(check IN ITEMS Endpoints Framing Backpressure Pause ResumeBatch ResumeCredit ResumeDrop
+                       Lifetime Capacity Growth Replacement InvalidFragments TimelyClose)
     add_test(NAME Player.ReliableUdp.${check} COMMAND PlayerReliableUdpChecks ${check})
     set_tests_properties(Player.ReliableUdp.${check} PROPERTIES TIMEOUT 90)
 endforeach()
+
+# Keep the allocation fault injector out of the normal transport tests.
+add_executable(PlayerReliableUdpAllocationChecks AllocationChecks.cpp)
+target_link_libraries(PlayerReliableUdpAllocationChecks PRIVATE PlayerReliableUdpLink)
+add_test(NAME Player.ReliableUdp.Allocation COMMAND PlayerReliableUdpAllocationChecks)
+set_tests_properties(Player.ReliableUdp.Allocation PROPERTIES TIMEOUT 90)

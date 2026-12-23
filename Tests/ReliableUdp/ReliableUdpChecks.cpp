@@ -62,7 +62,8 @@ struct Pair {
 void Endpoints() {
     Link link;
     REQUIRE(!link.Listen(0, 0));
-    REQUIRE(!link.Listen(0, 33));
+    REQUIRE(link.Listen(0, 33));
+    link.Close();
     REQUIRE(!link.Connect(0));
     REQUIRE(!link.ConnectDirect("0.0.0.0", 1234));
     for (std::string_view bad : {"localhost", "127.1", "1.01.2.3", "1.2.3.256", "224.1.2.3",
@@ -113,7 +114,11 @@ void Backpressure() {
     auto& receiver = pair.Server;
     const auto id = pair.AtClient;
     const Bytes a = Payload(Link::MaxFrameBytes, 1), b = Payload(Link::MaxFrameBytes, 2);
-    REQUIRE(sender.Send(id, a) && sender.Send(id, b));
+    REQUIRE(!sender.CanQueueGameplay(0, 0));
+    REQUIRE(!sender.CanQueueGameplay(id, SIZE_MAX));
+    REQUIRE(sender.CanQueueGameplay(id, a.size()) && sender.Send(id, a));
+    REQUIRE(!sender.CanQueueGameplay(id, 1) && sender.CanQueueGameplay(id, 0));
+    REQUIRE(sender.Send(id, b));
     REQUIRE(!sender.Send(id, Bytes{1}) && sender.LastError() == "send queue full");
     Wait([&] { pair.Pump(); return sender.Send(id, a); });
     // Pump without polling, then observe the entire published byte budget
@@ -142,7 +147,10 @@ void Backpressure() {
         return Bytes{static_cast<std::uint8_t>(n >> 8), static_cast<std::uint8_t>(n)};
     };
     std::size_t sent = 0, received = 0;
-    for (; sent < Link::MaxQueuedFrames; ++sent) REQUIRE(sender.Send(id, tag(sent)));
+    for (; sent < Link::MaxQueuedFrames; ++sent) {
+        REQUIRE(sender.CanQueueGameplay(id, 2) == (sent < Link::MaxQueuedFrames / 2));
+        REQUIRE(sender.Send(id, tag(sent)));
+    }
     REQUIRE(!sender.Send(id, tag(sent)) && sender.LastError() == "send queue full");
     constexpr auto goal = Link::MaxPendingEvents * 4;
     auto send = [&] {
@@ -157,7 +165,7 @@ void Backpressure() {
             ++received;
         }
     };
-    // The 512th event waits for the reserved disconnect slot.
+    // Control records must not take any frame slots.
     for (int i = 0; i < 180; ++i) {
         send();
         pair.Pump();
@@ -165,8 +173,15 @@ void Backpressure() {
     }
     Wait([&] { send(); pair.Pump(); return sent > Link::MaxPendingEvents; });
     receive();
-    REQUIRE(received < Link::MaxPendingEvents && sent > Link::MaxPendingEvents);
+    REQUIRE(received <= Link::MaxPendingEvents && sent > Link::MaxPendingEvents);
     std::cout << "sent before draining: " << sent << ", published: " << received << '\n';
+    // Explicit pause is independent of the automatic receive-credit pause.
+    // Freeing global slots must not cause Pump to resume this connection.
+    REQUIRE(receiver.Pause(pair.AtServer));
+    for (int i = 0; i < 4; ++i) pair.Pump();
+    REQUIRE(!receiver.Poll(pending) && receiver.IsPaused(pair.AtServer));
+    REQUIRE(receiver.Resume(pair.AtServer));
+    receive();
     Wait([&] { send(); pair.Pump(); receive(); return received == goal; });
     // A control event must still fit behind the queued frames.
     sent = received = 0;
@@ -185,7 +200,132 @@ void Backpressure() {
             ++received;
         }
     }
-    REQUIRE(closed && received < Link::MaxPendingEvents);
+    REQUIRE(closed && received <= Link::MaxPendingEvents);
+}
+
+void Pause() {
+    Pair pair;
+    auto& server = pair.Server;
+    const auto paused = pair.AtServer;
+    REQUIRE(!server.Pause(0) && !server.Resume(0));
+    // Queue traffic in both directions. Pause must also hold any frames that
+    // the receive callback published before the application got to Poll.
+    REQUIRE(pair.Client.Send(pair.AtClient, Bytes{1}));
+    REQUIRE(pair.Client.Send(pair.AtClient, Bytes{2}));
+    REQUIRE(pair.Next(server, Type::Frame).Data == Bytes{1});
+    REQUIRE(server.Send(paused, Bytes{3}));
+    REQUIRE(server.Pause(paused) && server.Pause(paused) && server.IsPaused(paused));
+    REQUIRE(server.Send(paused, Bytes{4}));
+    REQUIRE(pair.Next(pair.Client, Type::Frame).Data == Bytes{3});
+    REQUIRE(pair.Next(pair.Client, Type::Frame).Data == Bytes{4});
+    REQUIRE(pair.Client.Send(pair.AtClient, Bytes{5}));
+
+    Link other;
+    REQUIRE(other.Connect(server.Port()));
+    Event e;
+    auto pump = [&] {
+        pair.Pump();
+        other.Pump();
+        REQUIRE(!pair.Client.Poll(e));
+    };
+    Wait([&] { pump(); return other.Poll(e); });
+    REQUIRE(e.Type == Type::Connected);
+    REQUIRE(other.Send(e.Peer, Bytes{6}));
+    Wait([&] { pump(); return server.Poll(e); });
+    REQUIRE(e.Type == Type::Connected && e.Peer != paused);
+    const auto live = e.Peer;
+    Wait([&] { pump(); return server.Poll(e); });
+    REQUIRE(e.Type == Type::Frame && e.Peer == live && e.Data == Bytes{6});
+    REQUIRE(!server.Poll(e));
+    REQUIRE(server.Resume(paused) && server.Resume(paused) && !server.IsPaused(paused));
+    REQUIRE(pair.Next(server, Type::Frame).Data == Bytes{2});
+    REQUIRE(pair.Next(server, Type::Frame).Data == Bytes{5});
+
+    REQUIRE(server.Pause(paused));
+    pair.Client.Close();
+    REQUIRE(pair.Next(server, Type::Disconnected).Peer == paused);
+    REQUIRE(!server.IsPaused(paused) && !server.Resume(paused));
+}
+
+void ResumeBatch() {
+    Pair pair;
+    auto& link = pair.Server;
+    auto& from = pair.Client;
+    const auto id = pair.AtServer;
+    REQUIRE(link.Pause(id));
+    const auto split = Payload(65537, 15);
+    REQUIRE(from.Send(pair.AtClient, split));
+    for (std::uint8_t i = 0; i != 64; ++i) REQUIRE(from.Send(pair.AtClient, Bytes{i}));
+    REQUIRE(from.Send(pair.AtClient, {}));
+    Event e;
+    // Keep the association and its reverse stream active while Foundation
+    // queues receive messages. No application frame may leak while paused.
+    auto reverse = [&] {
+        REQUIRE(link.Send(id, Bytes{99}));
+        REQUIRE(pair.Next(from, Type::Frame).Data == Bytes{99});
+        REQUIRE(!link.Poll(e));
+    };
+    for (int i = 0; i < 32; ++i) reverse();
+    REQUIRE(link.Resume(id));
+    // No Pump between Resume and Poll. Reassembled frames precede any new
+    // messages, including after a second pause with an unread event batch.
+    REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Peer == id && e.Data == split);
+    REQUIRE(link.Pause(id));
+    REQUIRE(from.Send(pair.AtClient, Bytes{77}));
+    for (int i = 0; i < 8; ++i) reverse();
+    REQUIRE(link.Resume(id));
+    for (std::uint8_t i = 0; i != 64; ++i)
+        REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Data == Bytes{i});
+    REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Data.empty());
+    REQUIRE(link.Poll(e) && e.Type == Type::Frame && e.Data == Bytes{77});
+    REQUIRE(!link.Poll(e));
+}
+
+void ResumeCredit() {
+    // Each receive pipe fits its own batch. Together the three batches exceed
+    // shared event credit. Place a split frame exactly at the first refusal.
+    constexpr std::size_t peers = 3, count = 200;
+    constexpr auto splitAt = Link::MaxPendingEvents - 2 * count;
+    static_assert(splitAt > 0 && splitAt < count);
+    Link server;
+    REQUIRE(server.Listen(0, peers));
+    std::array<Link, peers> clients;
+    std::array<std::uint32_t, peers> ids{};
+    const auto make = [](std::size_t i, std::size_t n) {
+        if (n == splitAt) return Payload(65537, static_cast<unsigned>(i));
+        return Bytes{static_cast<std::uint8_t>(i), static_cast<std::uint8_t>(n)};
+    };
+    Event e;
+    for (std::size_t i = 0; i < peers; ++i) {
+        auto& client = clients[i];
+        REQUIRE(client.Connect(server.Port()));
+        Wait([&] { server.Pump(); client.Pump(); return server.Poll(e); });
+        REQUIRE(e.Type == Type::Connected);
+        ids[i] = e.Peer;
+        REQUIRE(server.Pause(ids[i]));
+        Wait([&] { server.Pump(); client.Pump(); return client.Poll(e); });
+        REQUIRE(e.Type == Type::Connected);
+        for (std::size_t n = 0; n < count; ++n) REQUIRE(client.Send(e.Peer, make(i, n)));
+    }
+    for (int round = 0; round < 48; ++round) {
+        for (const auto id : ids) REQUIRE(server.Send(id, Bytes{9}));
+        for (auto& client : clients) {
+            Wait([&] { server.Pump(); client.Pump(); return client.Poll(e); });
+            REQUIRE(e.Type == Type::Frame && e.Data == Bytes{9});
+        }
+        REQUIRE(!server.Poll(e));
+    }
+    for (const auto id : ids) REQUIRE(server.Resume(id));
+    // Pause again while the third peer has both already published messages
+    // and a held fragment. It must recover in order without another Pump.
+    REQUIRE(server.Pause(ids.back()) && server.Resume(ids.back()));
+    for (std::size_t i = 0; i < peers; ++i) {
+        for (std::size_t n = 0; n < count; ++n) {
+            REQUIRE(server.Poll(e));
+            REQUIRE(e.Type == Type::Frame && e.Peer == ids[i] && e.Data == make(i, n));
+        }
+    }
+    REQUIRE(!server.Poll(e));
 }
 
 void Lifetime() {
@@ -284,16 +424,49 @@ struct RawPeer final : Foundation::IReliableUdper {
     }
 };
 
-void Capacity() {
+void ResumeDrop() {
     Link server;
-    REQUIRE(server.Listen(0, Link::MaxPeers));
+    REQUIRE(server.Listen(0, 1));
     Foundation::StandaloneNet net;
     REQUIRE(net.Start());
-    std::array<RawPeer, Link::MaxPeers + 1> clients;
+    RawPeer remote;
+    REQUIRE(net.Api()->LaunchReliableUdper(&remote, "127.0.0.1", server.Port()));
+    Event e;
+    Wait([&] { net.Update(); server.Pump(); return remote.Open && server.Poll(e); });
+    REQUIRE(e.Type == Type::Connected);
+    const auto id = e.Peer;
+    REQUIRE(server.Pause(id));
+    auto write = [&](Bytes msg) { REQUIRE(remote.Send(msg.data(), static_cast<int>(msg.size()))); };
+    write({0,0,0,1,0,0,0,0,42});
+    Bytes first(65536, 0);
+    first[1] = 1;
+    write(std::move(first));
+    write({0,1,0,0,0,0,255,255,42}); // Offset gap during synchronous reassembly.
+    for (std::size_t i = 1; i <= 32; ++i) {
+        REQUIRE(server.Send(id, Bytes{5}));
+        Wait([&] { server.Pump(); net.Update(); return remote.Messages.size() == i; });
+        REQUIRE(!server.Poll(e));
+    }
+    REQUIRE(!server.Resume(id) && server.LastError().find("fragment") != std::string::npos);
+    REQUIRE(server.Poll(e) && e.Peer == id && e.Type == Type::Frame && e.Data == Bytes{42});
+    REQUIRE(server.Poll(e) && e.Peer == id && e.Type == Type::Disconnected);
+    REQUIRE(e.Error == server.LastError() && !server.IsPaused(id));
+    server.Disconnect(id);
+    Wait([&] { server.Pump(); net.Update(); return remote.Closed; });
+    REQUIRE(!server.Poll(e) && !server.Resume(id) && !server.Send(id, {}));
+}
+
+void Capacity() {
+    constexpr std::size_t limit = 35;
+    Link server;
+    REQUIRE(server.Listen(0, limit));
+    Foundation::StandaloneNet net;
+    REQUIRE(net.Start());
+    std::array<RawPeer, limit + 1> clients;
     std::set<std::uint32_t> ids;
     Event e;
     auto pump = [&] { net.Update(); server.Pump(); };
-    for (std::size_t i = 0; i < Link::MaxPeers; ++i) {
+    for (std::size_t i = 0; i < limit; ++i) {
         REQUIRE(net.Api()->LaunchReliableUdper(&clients[i], "127.0.0.1", server.Port()));
         Wait([&] { pump(); return clients[i].Open && server.Poll(e); });
         REQUIRE(e.Type == Type::Connected && e.Peer && ids.insert(e.Peer).second);
@@ -301,7 +474,7 @@ void Capacity() {
     }
     REQUIRE(net.Api()->LaunchReliableUdper(&clients.back(), "127.0.0.1", server.Port()));
     Wait([&] { pump(); REQUIRE(!server.Poll(e)); return clients.back().Closed; });
-    for (std::size_t i = 0; i < Link::MaxPeers; ++i) {
+    for (std::size_t i = 0; i < limit; ++i) {
         Wait([&] { pump(); return !clients[i].Messages.empty(); });
         const Bytes expected{0,0,0,1,0,0,0,0,static_cast<std::uint8_t>(i)};
         REQUIRE(clients[i].Messages.front() == expected);
@@ -327,13 +500,97 @@ void Capacity() {
     REQUIRE(ids.empty());
 }
 
-void Replacement() {
+void Growth() {
+    // Keep the server on one port. Each independent client network owns
+    // fewer than 128 UDP sockets, including the replacement.
+    constexpr std::size_t count = 513, perNet = 96;
     Link server;
     REQUIRE(server.Listen(0));
+    std::array<Foundation::StandaloneNet, count / perNet + 1> networks;
+    for (auto& net : networks) REQUIRE(net.Start());
+    auto clients = std::make_unique<RawPeer[]>(count + 3);
+    std::array<std::uint32_t, count> ids{};
+    std::set<std::uint32_t> active;
+    auto pump = [&] {
+        for (auto& net : networks) net.Update();
+        server.Pump();
+    };
+    Event e;
+    auto join = [&](std::size_t i) {
+        auto* net = networks[i / perNet].Api();
+        REQUIRE(net->LaunchReliableUdper(&clients[i], "127.0.0.1", server.Port()));
+        Wait([&] {
+            pump();
+            REQUIRE(!clients[i].Closed);
+            return clients[i].Open && server.Poll(e);
+        });
+        REQUIRE(e.Type == Type::Connected && e.Peer && active.insert(e.Peer).second);
+        return e.Peer;
+    };
+    for (std::size_t i = 0; i < count; ++i) ids[i] = join(i);
+    REQUIRE(active.size() == count);
+    // Check every live route in both directions with a unique binary tag.
+    auto exchange = [&](std::size_t first, std::uint8_t round) {
+        auto packet = [&](std::size_t i) {
+            return Bytes{0,0,0,3,0,0,0,0,round,std::uint8_t(i >> 8),std::uint8_t(i)};
+        };
+        for (std::size_t i = first; i < first + count; ++i) {
+            auto& client = clients[i];
+            client.Messages.clear();
+            const auto bytes = packet(i);
+            REQUIRE(client.Open && !client.Closed && client.Send(bytes.data(), int(bytes.size())));
+        }
+        auto remaining = active;
+        Wait([&] {
+            pump();
+            while (server.Poll(e)) {
+                REQUIRE(e.Type == Type::Frame && remaining.erase(e.Peer) == 1);
+                REQUIRE(e.Data.size() == 3 && e.Data[0] == round);
+                const std::size_t i = std::size_t(e.Data[1]) * 256 + e.Data[2];
+                REQUIRE(i >= first && i < first + count && ids[i % count] == e.Peer);
+                REQUIRE(server.Send(e.Peer, e.Data));
+            }
+            if (!remaining.empty()) return false;
+            for (std::size_t i = first; i < first + count; ++i) {
+                REQUIRE(!clients[i].Closed);
+                if (clients[i].Messages.empty()) return false;
+                REQUIRE(clients[i].Messages.size() == 1 && clients[i].Messages.front() == packet(i));
+            }
+            return true;
+        });
+    };
+    exchange(0, 1);
+    const auto old = ids.front();
+    server.Disconnect(old);
+    REQUIRE(server.Poll(e) && e.Type == Type::Disconnected && e.Peer == old);
+    active.erase(old);
+    REQUIRE(!server.Send(old, {}));
+    ids.front() = join(count);
+    REQUIRE(ids.front() != old && active.size() == count);
+    exchange(1, 2);
+    for (auto id : ids) server.Disconnect(id);
+    // A stalled consumer must still be able to drain every close in order.
+    // A new attempt can join once that backlog has been consumed.
+    auto& rejected = clients[count + 1];
+    REQUIRE(networks.back().Api()->LaunchReliableUdper(&rejected, "127.0.0.1", server.Port()));
+    Wait([&] { pump(); return rejected.Closed; });
+    while (server.Poll(e)) REQUIRE(e.Type == Type::Disconnected && active.erase(e.Peer) == 1);
+    REQUIRE(active.empty());
+    const auto fresh = join(count + 2);
+    REQUIRE(server.Send(fresh, Bytes{42}));
+    Wait([&] { pump(); return !clients[count + 2].Messages.empty(); });
+    REQUIRE(clients[count + 2].Messages.front().back() == 42);
+    std::cout << "simultaneous peers: " << count << ", bidirectional rounds: 2, replaced: 1\n";
+}
+
+void Replacement() {
+    constexpr std::size_t limit = 32;
+    Link server;
+    REQUIRE(server.Listen(0, limit));
     Foundation::StandaloneNet net;
     REQUIRE(net.Start());
-    std::array<RawPeer, Link::MaxPeers + 1> clients;
-    std::array<std::uint32_t, Link::MaxPeers> ids{};
+    std::array<RawPeer, limit + 1> clients;
+    std::array<std::uint32_t, limit> ids{};
     auto launch = [&](RawPeer& client) {
         REQUIRE(net.Api()->LaunchReliableUdper(&client, "127.0.0.1", server.Port()));
     };
@@ -407,8 +664,13 @@ int main(int argc, char** argv) try {
     if (name == "Endpoints") Endpoints();
     else if (name == "Framing") Framing();
     else if (name == "Backpressure") Backpressure();
+    else if (name == "Pause") Pause();
+    else if (name == "ResumeBatch") ResumeBatch();
+    else if (name == "ResumeCredit") ResumeCredit();
+    else if (name == "ResumeDrop") ResumeDrop();
     else if (name == "Lifetime") Lifetime();
     else if (name == "Capacity") Capacity();
+    else if (name == "Growth") Growth();
     else if (name == "Replacement") Replacement();
     else if (name == "InvalidFragments") InvalidFragments();
     else if (name == "TimelyClose") TimelyClose();
