@@ -872,6 +872,10 @@ bool LocalReplicationClient::HasControl() const noexcept {
     return _Impl->Connected() && _Impl->World.ControlledObject() != 0;
 }
 
+double LocalReplicationClient::ClientPredictionRate() {
+    return _Impl->Connected() ? _Impl->World.ClientPredictionRate() : 1.0;
+}
+
 void LocalReplicationClient::CancelInput() {
     _Impl->World.CancelInput();
 }

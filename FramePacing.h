@@ -32,6 +32,21 @@ private:
 GRuntime::PresentationMode ChoosePresentation(GRuntime::IPresentationControl* control,
     bool vsync, std::string& diagnostic);
 
+class FixedStepAccumulator {
+public:
+    static constexpr double StepSeconds = 1.0 / 60.0;
+    struct Frame {
+        float Elapsed;
+        unsigned Steps;
+        float Interpolation;
+    };
+    void Reset() { _Remainder = 0; }
+    Frame Advance(double elapsed, double predictionRate = 1.0);
+
+private:
+    double _Remainder = 0;
+};
+
 class FrameSchedule {
 public:
     using Time = std::chrono::steady_clock::time_point;

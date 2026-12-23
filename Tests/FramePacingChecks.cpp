@@ -2,7 +2,10 @@
 #if defined(_WIN32)
 #include "../Platforms/Windows/WindowPower.h"
 #endif
+#include <algorithm>
+#include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -177,6 +180,70 @@ void Presentation() {
     Check(ChoosePresentation(nullptr, false, error) == PresentationMode::VSync, "Missing optional extension");
 }
 
+void PredictionSteps() {
+    constexpr double step = FixedStepAccumulator::StepSeconds;
+    static_assert(step == 1.0 / 60.0);
+    FixedStepAccumulator clock;
+    // Same five seconds of wall time, irrespective of the presentation rate.
+    for (int fps : {60, 20, 120}) {
+        clock.Reset();
+        for (int hz : {60, 50, 40, 60}) {
+            unsigned steps = 0;
+            for (int i = 0; i < 5 * fps; ++i) {
+                const auto frame = clock.Advance(1.0 / fps, hz / 60.0);
+                Check(frame.Elapsed == static_cast<float>(1.0 / fps), "Prediction scaled the frame delta");
+                Check(frame.Steps <= 6 && frame.Interpolation >= 0 && frame.Interpolation <= 1, "Frame bounds");
+                steps += frame.Steps;
+                Check(std::abs(steps + double(frame.Interpolation) - (i + 1.0) * hz / fps) < 1e-5,
+                    "Prediction lost fractional steps or replayed a backlog");
+            }
+            Check(steps == 5u * hz, "Wrong number of prediction steps over five seconds");
+        }
+    }
+
+    clock.Reset();
+    const auto slow = clock.Advance(1., 40. / 60.);
+    Check(slow.Elapsed == .1f && slow.Steps == 4, "Clamp elapsed time before scaling prediction");
+    Check(clock.Advance(1.).Steps == 6, "Default frame catch-up limit");
+    Check(clock.Advance(0.).Steps == 0, "Deferred work after a stalled frame");
+    clock.Reset();
+    for (double invalid : {0., -1., 1.1, std::numeric_limits<double>::quiet_NaN()}) {
+        const auto frame = clock.Advance(step, invalid);
+        Check(frame.Steps == 1 && frame.Interpolation == 0, "Invalid prediction rate poisoned the clock");
+    }
+
+    Check(clock.Advance(step, .5).Interpolation == .5f, "Lost partial step");
+    Check(clock.Advance(step * .5).Steps == 1, "Rate change discarded the prior fractional step");
+    clock.Advance(step, .5);
+    clock.Reset(); // Paused or awaiting admission.
+    Check(clock.Advance(step * .5).Steps == 0, "Resumed with a partial step from before the pause");
+    FixedStepAccumulator nextSession;
+    Check(nextSession.Advance(step).Steps == 1 && nextSession.Advance(0).Interpolation == 0,
+        "A new session inherited timing from the last session");
+}
+
+void PredictionBetweenPresents() {
+    const FrameSchedule::Time start{};
+    // A headless client wakes at 60 Hz. A capped window pumps the link
+    // between presentations. Neither path waits for a render to predict.
+    for (const auto plan : {FramePlan{true, false, 60}, FramePlan{true, true, 15}}) {
+        FixedStepAccumulator simulation;
+        FrameSchedule schedule;
+        auto now = start;
+        unsigned steps = 0, skippedSteps = 0;
+        for (int i = 0; i < 400 && now < start + 5s; ++i) {
+            const bool render = schedule.Begin(now, plan.Fps) && plan.Visible;
+            const auto next = std::min(now + schedule.Remaining(now), start + 5s);
+            const auto frame = simulation.Advance(std::chrono::duration<double>(next - now).count(), 40. / 60.);
+            steps += frame.Steps;
+            if (!render) skippedSteps += frame.Steps;
+            now = next;
+        }
+        Check(steps == 200 && skippedSteps > 0 && (plan.Visible || skippedSteps == steps),
+            "Non-rendered frames lost prediction time");
+    }
+}
+
 void Scheduling() {
     FrameSchedule timer;
     const FrameSchedule::Time first{};
@@ -209,6 +276,8 @@ int main() {
         Focus();
         Presentation();
         Scheduling();
+        PredictionSteps();
+        PredictionBetweenPresents();
 #if defined(_WIN32)
         PowerHints();
 #endif

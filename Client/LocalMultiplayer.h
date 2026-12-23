@@ -51,6 +51,7 @@ public:
     bool NeedsExecution() const noexcept;
     bool ExecutionStarted(std::string& error);
     bool HasControl() const noexcept;
+    double ClientPredictionRate();
     void EnableLatencyMeasurement(bool enabled);
     std::optional<double> RoundTripMilliseconds() const;
     void CancelInput();

@@ -154,6 +154,10 @@ bool LocalMultiplayer::HasControl() const noexcept {
     return _Connected && _Replication && _Replication->HasControl();
 }
 
+double LocalMultiplayer::ClientPredictionRate() {
+    return _Replication ? _Replication->ClientPredictionRate() : 1.0;
+}
+
 bool LocalMultiplayer::Start(GRuntime::IGRuntime& runtime,
     const GameSproutHost::ClientHostLaunch& launch, std::string& error) {
     const auto identity = std::to_string(launch.ClientIndex) + " " + std::string(launch.InstanceID);

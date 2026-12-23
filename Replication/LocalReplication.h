@@ -52,6 +52,7 @@ public:
     bool NeedsExecution() const noexcept;
     bool ExecutionStarted(std::string& error);
     bool HasControl() const noexcept;
+    double ClientPredictionRate();
     void CancelInput();
     // Disabled by default. Measures an admitted, application-level round trip
     // across the full game link, including both host ticks.

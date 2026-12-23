@@ -1,6 +1,7 @@
 #include "FramePacing.h"
 #include <algorithm>
 #include <charconv>
+#include <limits>
 
 namespace GPlayer {
 bool FramePolicy::SetRunInBackground(bool enabled) {
@@ -79,6 +80,19 @@ GRuntime::PresentationMode ChoosePresentation(GRuntime::IPresentationControl* co
         diagnostic = error.empty() ? "Failed to change the window presentation mode" : error;
     }
     return control->GetPresentationMode();
+}
+
+FixedStepAccumulator::Frame FixedStepAccumulator::Advance(double elapsed, double predictionRate) {
+    elapsed = std::clamp(elapsed, 0.0, 0.1);
+    if (!(predictionRate > 0 && predictionRate <= 1)) predictionRate = 1;
+    // Only new fixed-step time follows the server. The frame delta, step
+    // duration and any partial step already earned keep their original units.
+    _Remainder += elapsed * predictionRate;
+    // A fractional rate can leave a complete step a few ulps short.
+    const double tolerance = predictionRate < 1 ? std::numeric_limits<double>::epsilon() : 0.0;
+    const auto steps = static_cast<unsigned>(std::min(6.0, (_Remainder + tolerance) / StepSeconds));
+    _Remainder = std::max(0.0, _Remainder - steps * StepSeconds);
+    return {static_cast<float>(elapsed), steps, static_cast<float>(std::clamp(_Remainder / StepSeconds, 0.0, 1.0))};
 }
 
 bool FrameSchedule::Begin(Time start, int fps) {

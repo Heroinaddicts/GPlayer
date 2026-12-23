@@ -483,8 +483,7 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
         std::cout << "Opened startup scene: " << startupSceneName << (headless ? " (headless)" : "") << std::endl;
 
     using Clock = std::chrono::steady_clock;
-    constexpr double fixedSeconds = 1.0 / 60.0;
-    double accumulator = 0;
+    GPlayer::FixedStepAccumulator simulation;
     bool presented = false;
     bool backgrounded = false;
     bool windowVisible = player.Window != nullptr;
@@ -654,19 +653,20 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
         // or expose partial trees, or replay the time spent waiting at join.
         const bool advance = plan.Advance && !awaitingAdmission;
         if (!advance) {
-            accumulator = 0;
+            simulation.Reset();
             previous = Clock::now();
         } else {
             GAMESPROUT_FRAME_SCOPE(Player, "player/update");
             if (inputEnabled) player.InputDevices.BeginFrame(*player.Runtime);
             const auto now = Clock::now();
-            const double elapsed = std::clamp(std::chrono::duration<double>(now - previous).count(), 0.0, 0.1);
+            double predictionRate = 1.0;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+            predictionRate = player.Multiplayer.ClientPredictionRate();
+#endif
+            const auto update = simulation.Advance(std::chrono::duration<double>(now - previous).count(), predictionRate);
             previous = now;
-            accumulator += elapsed;
-            const auto steps = static_cast<unsigned>(std::min(6.0, accumulator / fixedSeconds));
-            accumulator -= steps * fixedSeconds;
-            const auto interpolation = static_cast<float>(std::clamp(accumulator / fixedSeconds, 0.0, 1.0));
-            player.Runtime->AdvanceFrame(static_cast<float>(elapsed), steps, static_cast<float>(fixedSeconds), interpolation);
+            player.Runtime->AdvanceFrame(update.Elapsed, update.Steps,
+                static_cast<float>(simulation.StepSeconds), update.Interpolation);
             player.Runtime->CompleteInputFrame();
         }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
