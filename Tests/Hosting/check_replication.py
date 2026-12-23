@@ -2,6 +2,7 @@
 from contextlib import ExitStack, contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import argparse
+import errno
 import hashlib
 import heapq
 import http.server
@@ -9,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import queue
+import random
+import secrets
 import select
 import shutil
 import socket
@@ -19,7 +22,7 @@ import tempfile
 import threading
 import time
 
-from package_layout import DEFAULT_PHYSICS_BACKEND, LOGIC, NO_WINDOW, RUNTIME, stage
+from package_layout import DEFAULT_PHYSICS_BACKEND, LOGIC, MAC, NO_WINDOW, RUNTIME, stage
 
 from check_hosting import Handler, LOOPBACK, launch_server, receive
 from check_clients import clean
@@ -100,13 +103,22 @@ def pump(controller, reports, stop):
         seq += 1
 
 
-def prepare_packages(root, args, logic, *, clients=("a", "b")):
+def prepare_packages(root, args, logic, *, clients=("a", "b"), with_assets=False):
     host = root / "Package"
-    host.mkdir()
-    subprocess.run([args.fixture, host, "--replication"], check=True, timeout=10,
+    host.mkdir(parents=True)
+    mode = "--replication-assets" if with_assets else "--replication"
+    subprocess.run([args.fixture, host, mode], check=True, timeout=10,
                    creationflags=NO_WINDOW)
     server = stage(host, args.server, logic)
-    players = [stage(root / name, args.player, logic, game=host / "Game") for name in clients]
+    mesh = {"Guid": "a9dccaec0efe4b41876aacd10835c2a8", "LocalID": 17} if with_assets else None
+    players = [stage(root / name, args.player, logic, game=host / "Game", scene_mesh=mesh)
+               for name in clients]
+    for exe in players:
+        # Keep the manifest and all local resources. A replication client must
+        # never open the startup scene, including before it can contact a server.
+        game = (exe.parent.parent / "Resources" if MAC else exe.parent) / "Game"
+        scene = json.loads((game / "Player.json").read_bytes())["Scenes"][0]
+        (game / "Artifact" / f"{scene['Guid']}_{scene['LocalID']}.gsasset").unlink()
     for name in (RUNTIME, LOGIC):
         hashes = {hashlib.sha256((exe.parent / name).read_bytes()).hexdigest() for exe in (server, *players)}
         assert len(hashes) == 1, (name, hashes)
@@ -114,20 +126,89 @@ def prepare_packages(root, args, logic, *, clients=("a", "b")):
     return server, players
 
 
-def launch_client(stack, players, index, port, instance, host, *, options=()):
+def check_interrupted_join(players):
+    with ExitStack() as stack:
+        sink = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        sink.bind((LOOPBACK, 0))
+        waiting = launch_client(stack, players, 1, sink.getsockname()[1], "inst-1", LOOPBACK)
+        deadline = time.monotonic() + 8
+        while not select.select([sink], [], [], .05)[0]:
+            if waiting.child.poll() is not None or time.monotonic() >= deadline:
+                raise AssertionError(("Client failed to start its link without a scene", waiting.lines[-20:]))
+        assert sink.recvfrom(65535)[0]
+        waiting.child.stdin.write(b"stop\n")
+        waiting.child.stdin.flush()
+        waiting.finish()
+        for prefix in ("GS_CLIENT_CONNECTED ", "GS_CLIENT_SYNC_PROGRESS ", "INITIAL ", "VIEW ", "RULE ", "PhysicsBackend="):
+            waiting.check(prefix, [])
+    print("PASS interrupted join without opening the startup scene or executing game logic")
+
+
+def launch_client(stack, players, index, port, instance, host, *, options=(), player_id=None, login_attempt=None):
+    if player_id is None:
+        player_id = index
+    if login_attempt is None:
+        login_attempt = secrets.randbelow((1 << 64) - 1) + 1
     exe = players[index - 1]
     return Process(stack, subprocess.Popen(
         [exe, "--headless", "--multiplayer", "--host=" + host, f"--port={port}",
-         "--transport=udp", f"--instance={instance}", f"--client-index={index}", *options],
+         "--transport=udp", f"--instance={instance}", f"--client-index={index}",
+         f"--player-id={player_id}", f"--login-attempt={login_attempt}", *options],
         cwd=exe.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         creationflags=NO_WINDOW), f"client{index}")
 
 
 def start_client(stack, players, index, initial, port, instance, host=LOOPBACK):
     proc = launch_client(stack, players, index, port, instance, host)
-    proc.expect(f"GS_CLIENT_CONNECTED {index} {instance}")
+    connected = f"GS_CLIENT_CONNECTED {index} {instance}"
+    proc.expect(connected)
+    prefix = f"GS_CLIENT_SYNC_PROGRESS {index} {instance} "
+    progress = [line for line in proc.lines if line.startswith("GS_CLIENT_SYNC_PROGRESS ")]
+    assert progress and progress[0] == prefix + "1", proc.lines[-20:]
+    previous = 0
+    for line in progress:
+        sequence = int(line.removeprefix(prefix))
+        assert line == prefix + str(sequence) and sequence > previous, progress
+        assert proc.lines.index(line) < proc.lines.index(connected), proc.lines
+        previous = sequence
     proc.expect(f"INITIAL {initial} 1")
     return proc
+
+
+def reserve_direct_port(stack, destination):
+    # Port reservations differ by protocol and address on Windows. Retain
+    # every successful bind until the test hands only destination UDP to the server.
+    # Try the OS choice once. Adjacent TCP assignments can all fall in one
+    # excluded UDP range. Step by seven of sixteen bands (coprime), varying
+    # the offset so independent test runs do not retry the same ports.
+    attempts = 16
+    low = 16384
+    width = (65536 - low) // attempts
+    port = 0
+    for attempt in range(attempts):
+        with ExitStack() as candidate:
+            tcp = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            local_tcp = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+            trap = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            unavailable = candidate.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+            try:
+                tcp.bind((destination, port))
+                port = tcp.getsockname()[1]
+                local_tcp.bind((LOOPBACK, port))
+                trap.bind((LOOPBACK, port))
+                unavailable.bind((destination, port))
+                tcp.listen()
+                local_tcp.listen()
+            except OSError as exc:
+                conflict = (exc.errno in (errno.EADDRINUSE, errno.EACCES) or
+                            getattr(exc, "winerror", None) in (10048, 10013))
+                if not conflict or attempt + 1 == attempts:
+                    raise
+                band = ((port - low) // width + 7) % attempts
+                port = low + band * width + random.randrange(width)
+                continue
+            stack.enter_context(candidate.pop_all())
+            return port, unavailable, trap, tcp, local_tcp
 
 
 def direct_connection(server, players):
@@ -150,11 +231,8 @@ def direct_connection(server, players):
                 assert (failure["stage"], failure["code"]) == ("bind", "REPLICATION_BIND_FAILED"), failure
                 failed.finish(1)
                 print("PASS occupied game interface", address, failure["stage"], failure["code"])
-        trap = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-        trap.bind((LOOPBACK, 0))
-        port = trap.getsockname()[1]
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as unavailable:
-            unavailable.bind((destination, port))
+        port, unavailable, trap, tcp, local_tcp = reserve_direct_port(stack, destination)
+        with unavailable:
             rejected = launch_client(stack, players, 1, port, "inst-1", destination)
             rejected.finish(1)
             rejected.check("GS_CLIENT_CONNECTED ", [])
@@ -162,10 +240,6 @@ def direct_connection(server, players):
             assert any(line.startswith(prefix) for line in rejected.lines), rejected.lines
             assert not select.select([trap], [], [], 0)[0], "Connection fell back to 127.0.0.1"
             print("PASS unreachable game endpoint", next(line for line in rejected.lines if line.startswith(prefix)))
-        # A TCP listener sharing the numeric port must never see a game connection.
-        tcp = stack.enter_context(socket.socket())
-        tcp.bind((destination, port))
-        tcp.listen()
         srv = start_server(port)
         receive(controller, "ready", 1, lease=40)
         client = start_client(stack, players, 1, 100, port, "inst-1", destination)
@@ -174,7 +248,7 @@ def direct_connection(server, players):
         srv.finish()
         client.finish(1)
         assert any(f"Game UDP {destination}:{port}:" in line for line in client.lines), client.lines
-        assert not select.select([trap, tcp], [], [], 0)[0], "Unexpected connection to loopback or TCP"
+        assert not select.select([trap, tcp, local_tcp], [], [], 0)[0], "Unexpected connection to loopback or TCP"
         print("PASS direct reliable UDP attachment, snapshot, server disconnect and no fallback", destination, port)
 
 
@@ -269,6 +343,8 @@ def check_updates(a, b, step, *, late_join):
         client.finish()
         client.check("RULE ", [])
         client.check("STALE ", [])
+        connected = next(i for i, line in enumerate(client.lines) if line.startswith("GS_CLIENT_CONNECTED "))
+        assert not any(line.startswith("GS_CLIENT_SYNC_PROGRESS ") for line in client.lines[connected:])
     a.check("INITIAL ", ["100 1"])
     b.check("INITIAL ", ["90 1" if late_join else "100 1"])
     a.check("VIEW ", ["100 -1 0", "90 17 1", "80 17 2", "80 -1 3", "70 -1 1", "60 -1 1"])
@@ -363,6 +439,7 @@ def run(root, args, logic):
     server, players = prepare_packages(root, args, logic)
     if args.physics_backends:
         return physics_backends(root, server, players)
+    check_interrupted_join(players)
     if sys.platform == "win32":
         direct_connection(server, players)
         # Only the game listener is wildcard. The control protocol is still

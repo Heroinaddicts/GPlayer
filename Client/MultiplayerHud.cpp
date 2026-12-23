@@ -1,5 +1,6 @@
 #include "MultiplayerHud.h"
 #include "MultiplayerHudName.h"
+#include "JoinWaitUi.h"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -48,6 +49,29 @@ int DisplayValue(std::optional<double> sample) {
 
 constexpr float Width = 120, Height = 15;
 constexpr Color Label{.69f, .76f, .85f};
+struct HudArea {
+    float Left = 0, Top = 0, Right = 0, Bottom = 0, Density = 1;
+};
+
+HudArea SafePixels(const RuntimeInputViewportMetrics& metrics) {
+    const auto& content = metrics.ContentRect;
+    const auto& safe = metrics.SafeArea;
+    const auto size = metrics.RenderSize;
+    if (!(content.Size.X > 0 && content.Size.Y > 0 && size.X > 0 && size.Y > 0)) return {};
+    const float sx = size.X / content.Size.X, sy = size.Y / content.Size.Y;
+    HudArea area{0, 0, size.X, size.Y, std::max({1.f, sx, sy, metrics.PixelRatio})};
+    if (safe.Size.X > 0 && safe.Size.Y > 0) {
+        const auto origin = safe.Position - content.Position;
+        area.Left = std::max(0.f, std::ceil(origin.X * sx));
+        area.Top = std::max(0.f, std::ceil(origin.Y * sy));
+        area.Right = std::min(size.X, std::floor((origin.X + safe.Size.X) * sx));
+        area.Bottom = std::min(size.Y, std::floor((origin.Y + safe.Size.Y) * sy));
+    }
+    if (!(area.Right > area.Left && area.Bottom > area.Top &&
+          std::isfinite(area.Right) && std::isfinite(area.Bottom))) return {};
+    return area;
+}
+
 struct Panel {
     UIDebugDrawList& List;
     float X, Y, Scale;
@@ -120,6 +144,10 @@ struct Panel {
         // separately would create gaps and overlap on fractional displays.
         const float x0 = std::round(X + (stacked ? (Width - labelWidth) * .5f : 5 - extra) * Scale);
         const float y0 = std::round(Y + (y + (Height - float(mask.Height) / density) * .5f) * Scale);
+        Mask(mask, x0, y0, density);
+    }
+
+    void Mask(HudNameMask& mask, float x0, float y0, float density) {
         const float pixel = Scale / density;
         // A vertical stem should be one quad, not one quad per scanline.
         // Merge equal-coverage runs and consume the covered pixels in place.
@@ -142,7 +170,49 @@ struct Panel {
             }
         }
     }
+
+    void Caption(const JoinWaitUi::Widget& widget, bool centered) {
+        const float density = std::clamp(Scale, 1.f, 2.f);
+        const int height = int(std::round((centered ? 17.f : widget.Height * (2.f / 3)) * density));
+        auto mask = RenderHudName(widget.Text, int(widget.Width * density), height);
+        const float x = widget.X + (centered ? (widget.Width - mask.Width / density) * .5f : 0);
+        const float y = widget.Y + (widget.Height - mask.Height / density) * .5f;
+        Mask(mask, std::round(X + x * Scale), std::round(Y + y * Scale), density);
+    }
+
+    void Prompt() {
+        using namespace JoinWaitUi;
+        Rect(0, 0, Dialog.Width, Dialog.Height, {.14f, .19f, .26f});
+        Rect(1, 1, Dialog.Width - 2, Dialog.Height - 2, {.018f, .029f, .05f});
+        Caption(Title, false);
+        Caption(Message, false);
+        const auto button = [&](const Widget& widget, Color fill) {
+            Rect(float(widget.X), float(widget.Y), float(widget.Width), float(widget.Height), fill);
+            Caption(widget, true);
+        };
+        button(ContinueButton, {.025f, .16f, .33f});
+        button(ExitButton, {.07f, .095f, .14f});
+    }
+
+    void Highlight(JoinWait::Action choice) {
+        using namespace JoinWaitUi;
+        const auto& button = choice == JoinWait::Action::Exit ? ExitButton : ContinueButton;
+        constexpr Color outline{.35f, .78f, 1.f};
+        const float x = float(button.X), y = float(button.Y), w = float(button.Width), h = float(button.Height);
+        Rect(x - 3, y - 3, w + 6, 2, outline);
+        Rect(x - 3, y + h + 1, w + 6, 2, outline);
+        Rect(x - 3, y - 1, 2, h + 2, outline);
+        Rect(x + w + 1, y - 1, 2, h + 2, outline);
+    }
 };
+}
+
+JoinWait::Layout JoinWait::Place(const RuntimeInputViewportMetrics& metrics) {
+    const auto [left, top, right, bottom, density] = SafePixels(metrics);
+    const auto& box = JoinWaitUi::Dialog;
+    const float scale = std::min({density, (right - left) / box.Width, (bottom - top) / box.Height});
+    return {left + (right - left - box.Width * scale) * .5f,
+        top + (bottom - top - box.Height * scale) * .5f, scale};
 }
 
 void MultiplayerHud::SetServerName(std::string_view utf8) {
@@ -168,42 +238,38 @@ void MultiplayerHud::Reset() {
 }
 
 const UIDebugDrawList* MultiplayerHud::Draw(const RuntimeInputViewportMetrics& metrics, std::optional<double> rttMs) {
-    const auto& content = metrics.ContentRect;
-    const auto& safe = metrics.SafeArea;
-    const auto size = metrics.RenderSize;
-    if (!(content.Size.X > 0 && content.Size.Y > 0 && size.X > 0 && size.Y > 0)) return nullptr;
-    const float sx = size.X / content.Size.X, sy = size.Y / content.Size.Y;
-    float left = 0, top = 0, right = size.X, bottom = size.Y;
-    if (safe.Size.X > 0 && safe.Size.Y > 0) {
-        const auto origin = safe.Position - content.Position;
-        left = std::max(left, std::ceil(origin.X * sx));
-        top = std::max(top, std::ceil(origin.Y * sy));
-        right = std::min(right, std::floor((origin.X + safe.Size.X) * sx));
-        bottom = std::min(bottom, std::floor((origin.Y + safe.Size.Y) * sy));
-    }
-    const float density = std::max({1.f, sx, sy, metrics.PixelRatio});
+    const auto [left, top, right, bottom, density] = SafePixels(metrics);
+    const auto prompt = Wait.Visible() ? JoinWait::Place(metrics) : JoinWait::Layout{};
     const bool stacked = !_ServerName.empty() && right - left < (Width + 45) * 2 * density &&
         bottom - top >= 2 * Height;
     const float rows = stacked ? 2.f : 1.f;
     const float scale = std::min({2 * density, (right - left) / Width, (bottom - top) / (Height * rows)});
-    if (!(scale >= 1 && std::isfinite(scale) && std::isfinite(right))) return nullptr;
+    if (scale <= 0 || (scale < 1 && !prompt.Scale)) return nullptr;
     const float x = std::max(left, right - (Width + 5) * scale);
     const float y = std::min(top + (5 + Height * (rows - 1)) * scale, bottom - Height * scale);
     const float nameSpace = _ServerName.empty() ? 0 : stacked ? Width : std::min(Width, (x - left) / scale);
-    const Layout key{x, y, scale, nameSpace, stacked};
+    const Layout key{x, y, scale, nameSpace, stacked, prompt};
+    const bool stats = !prompt.Scale || (scale >= 1 && y + Height * scale <= prompt.Y);
+    const auto highlight = Wait._Pressed != JoinWait::Action::None ? Wait._Pressed : Wait._Focus;
     Panel panel{_DrawList, key.X, key.Y, key.Scale};
+    Panel dialog{_DrawList, prompt.X, prompt.Y, prompt.Scale};
     const int fps = DisplayValue(_Fps), rtt = DisplayValue(rttMs);
     if (key != _Last) {
         _DrawList.Triangles.clear();
-        panel.Static(_ServerName, nameSpace, stacked);
+        if (stats) panel.Static(_ServerName, nameSpace, stacked);
+        if (prompt.Scale) dialog.Prompt();
         _StaticTriangles = _DrawList.Triangles.size();
         _Last = key;
-    } else if (_FpsLabel == fps && _RttLabel == rtt) {
+    } else if (_FpsLabel == fps && _RttLabel == rtt && _Highlight == highlight) {
         return &_DrawList;
     }
     _DrawList.Triangles.resize(_StaticTriangles);
-    panel.Value(36, fps, {.27f, 1, .72f});
-    panel.Value(89, rtt, {.4f, .81f, 1});
+    if (stats) {
+        panel.Value(36, fps, {.27f, 1, .72f});
+        panel.Value(89, rtt, {.4f, .81f, 1});
+    }
+    if (prompt.Scale) dialog.Highlight(highlight);
+    _Highlight = highlight;
     _FpsLabel = fps;
     _RttLabel = rtt;
     return &_DrawList;

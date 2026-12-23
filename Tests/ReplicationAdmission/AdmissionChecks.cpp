@@ -1,5 +1,8 @@
 #include "../../Replication/LocalReplication.h"
+#include "../../Replication/Admission.h"
 #include "../../Client/LocalMultiplayer.h"
+#include "../../Replication/SceneTransfer.h"
+#include "../../Client/JoinResources.h"
 #include "../../Replication/ReliableUdpLink.h"
 #include <GameSproutFramework/Commands.h>
 #include <GameSproutFramework/Replication.h>
@@ -10,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <source_location>
 #include <stdexcept>
 #include <thread>
 #if defined(_WIN32)
@@ -28,6 +32,22 @@ GSF_REQUEST(ControlledCall)
 struct Dial { std::int32_t Direction = 0; };
 struct SwitchState { std::int32_t Edges = 0; };
 struct Signal { std::int32_t Code = 0; };
+struct GateState { std::int32_t Value = 1; };
+namespace GameSproutFramework {
+template<> struct Schema<GateState> {
+    static constexpr std::string_view Name = "GateState";
+    static constexpr auto Fields = std::tuple{Describe<&GateState::Value>(Name, "Value", Visibility::Relevant)};
+    struct Writer {
+        WriteField<&GateState::Value> Value;
+        explicit Writer(Detail::Draft<GateState>& draft) : Value(draft) {}
+    };
+    struct Reader {
+        const std::int32_t Value;
+        explicit Reader(const GateState& state) : Value(state.Value) {}
+    };
+    using OwnerReader = Reader;
+};
+}
 GSF_REQUEST(Dial, &Dial::Direction)
 GSF_REQUEST(SwitchState, &SwitchState::Edges)
 GSF_EVENT(Signal, &Signal::Code)
@@ -44,6 +64,11 @@ constexpr int BurstSize = 17;
 constexpr int Signals = 11;
 using DialStream = GameSproutFramework::CommandStream<Dial, SwitchState>;
 using StateSnapshot = GameSproutFramework::CommandSnapshot<SwitchState>;
+
+static_assert(sizeof(ReplicationWireTag) == 10 && std::string_view(ReplicationWireTag) == "GS.REPL.4");
+static_assert(Admission::Start == "GS.REPL.4 START " && Admission::Complete == "GS.REPL.4 COMPLETE ");
+static_assert(Admission::ClientSceneReady == "GS.REPL.4 CLIENT_SCENE_READY " && Admission::Ready == "GS.REPL.4 READY ");
+static_assert(Admission::Mismatch == "GS.REPL.4 PHYSICS_BACKEND_MISMATCH");
 
 SwitchState Turn(const SwitchState& previous, const GameSproutFramework::CommandStep<Dial>& step) {
     auto result = previous;
@@ -93,6 +118,18 @@ void LaunchArguments() {
     auto local = base;
     Check(local.Parse("--host=127.0.0.1", error) && local.Validate(false, error) && local.Validate(true, error) &&
           local.ServerName.empty() && local.Launch.Host == "127.0.0.1", "Loopback launch failed");
+    LocalClientOptions login = local;
+    Check(login.Parse("--player-id=18446744073709551615", error) && !login.Validate(true, error) &&
+          login.Parse("--login-attempt=4294967297", error) && login.Validate(true, error) &&
+          login.Login == Admission::Login{UINT64_MAX, 4294967297ULL} &&
+          !login.Parse("--login-attempt=2", error) && !login.Parse("--player-id=1", error),
+          "Invalid or duplicate login parameters");
+    for (auto badNumber : {"", "0", "01", " 7", "-1", "9a", "18446744073709551616"}) {
+        LocalClientOptions invalid = local;
+        Check(!invalid.Parse(std::string("--player-id=") + badNumber, error) &&
+              !invalid.Parse(std::string("--login-attempt=") + badNumber, error),
+              "Malformed identity accepted");
+    }
     constexpr auto direct = "--host=192.0.2.5";
     constexpr auto label = "--server-name=Example = Tokyo \xf0\x9f\x8c\x90";
     auto launch = base;
@@ -117,10 +154,10 @@ void LaunchArguments() {
     Check(local.Validate(false, error) && !launch.Validate(false, error), "TCP not restricted to local host");
 }
 
-class Root final : public GameSproutFramework::ServerScript<> {
+class Root final : public GameSproutFramework::ServerScript<GateState> {
 public:
     Root() { ReplicateSubtree(); }
-    bool Revoked = false;
+    bool RevokeOwner = false;
     bool Reassign = false;
     GameSproutFramework::PlayerHandle Occupant;
     GameSproutFramework::PlayerInput LastInput;
@@ -135,11 +172,8 @@ public:
     StateSnapshot Snapshot;
     GameSproutFramework::NetworkIdentity Identity;
     std::function<bool()> Nested;
-    std::uint64_t ReplicationOwner(std::uint64_t& peer) const noexcept override {
-        peer = Revoked ? 0 : 1;
-        return Revoked ? 2 : 1;
-    }
     void OnInitialized(IGRuntime*) override {
+        SetOwner(1);
         Check(HandleControlled<ControlledCall>([this](const Caller&, const ControlledCall&) {
             ++ControlledCalls;
             return Reply::Accept();
@@ -155,6 +189,10 @@ public:
         }), "Cannot install request handler");
     }
     void FixedUpdate(IGRuntime*, float) override {
+        if (RevokeOwner) {
+            RevokeOwner = false;
+            SetOwner(0);
+        }
         auto players = Players();
         Occupant = players.Find(1);
         if (!Occupant) return;
@@ -188,14 +226,14 @@ public:
     }
 };
 
-class Controller final : public GameSproutFramework::ClientScript<> {
+class Controller final : public GameSproutFramework::ClientScript<GateState> {
 public:
     GameSproutFramework::PlayerHandle Local;
     GameSproutFramework::PlayerMotion Latest;
     std::uint64_t Control = 0;
     bool SendDirection = false, Jump = false;
     bool Sent = false;
-    bool EarlyAttempt = false, EarlyAccepted = false;
+    bool EarlyAttempt = false, EarlyAccepted = false, Updated = false;
     bool SendBurst = false, Ordered = true;
     bool SendControlled = false;
     int ControlledReplies = 0;
@@ -209,6 +247,10 @@ public:
     GameSproutFramework::NetworkIdentity Identity;
     int Replies = 0;
     std::function<bool()> Nested;
+    void OnCreate(IGRuntime*) override {
+        EarlyAttempt = !Players().Local();
+        EarlyAccepted = bool(Request(GateCall{-1, "early"}, [](Reply) {}));
+    }
     void OnInitialized(IGRuntime*) override {
         Check(OnEvent<Signal>([this](const GameSproutFramework::EventContext& context, const Signal& signal) {
             ++Received;
@@ -234,12 +276,9 @@ public:
             Check(Stream.FixedUpdate(Players(), Self(), {}, Turn), "Missing client command stream");
     }
     void Update(IGRuntime*, float) override {
+        Updated = true;
         auto players = Players();
         Local = players.Local();
-        if (!Local && !EarlyAttempt) {
-            EarlyAttempt = true;
-            EarlyAccepted = bool(Request(GateCall{-1, "early"}, [](Reply) {}));
-        }
         if (!Local || !players.HasControl(Local)) return;
         Control = players.ControlGeneration(Local);
         Identity = players.Identity(Self());
@@ -271,7 +310,7 @@ public:
 };
 
 template<class T>
-void Attach(IGRuntime& runtime, IGameObject* node, const char* guid, const char* name) {
+void Register(IGRuntime& runtime, const char* guid, const char* name, IGameObject* node = nullptr) {
     ScriptTypeRegistration type;
     type.Info.TypeID = guid;
     type.Info.Name = name;
@@ -286,7 +325,7 @@ void Attach(IGRuntime& runtime, IGameObject* node, const char* guid, const char*
     type.Destroy = [](IScript* script) { delete script; };
     std::string error;
     Check(runtime.RegisterScriptType(type, error), error);
-    Check(runtime.AddScriptComponent(node, type.Info.TypeID, type.Source, 0, error), error);
+    if (node) Check(runtime.AddScriptComponent(node, type.Info.TypeID, type.Source, 0, error), error);
 }
 
 // Delay the world ACK independently from the gameplay stream. The relay
@@ -520,6 +559,319 @@ void CheckLatency(LocalReplicationServer& server, LocalReplicationClient& client
     std::cout << "Idle RTT including relay holds = " << sample << " ms, expiry, recovery and toggle passed\n";
 }
 
+// A deterministic owner-thread gate lets the reliable link keep pumping
+// without starting physics or touching disk while the resource task is held.
+struct Resources final : IJoinResources {
+    bool Hold = false, Fail = false, Pending = false, Cancelled = false;
+    unsigned Loads = 0;
+    std::uint64_t Milestones = 0;
+    bool Begin(std::span<const ResourceReference>, std::string&) override {
+        Check(!Pending && !Cancelled, "Concurrent or cancelled resource load");
+        Pending = true;
+        ++Loads;
+        return true;
+    }
+    bool Poll(bool& done, std::string& error) override {
+        Check(Pending && !Cancelled, "Polled idle resources");
+        if (Fail) {
+            error = "missing local fixture";
+            return false;
+        }
+        done = !Hold;
+        if (done) Pending = false;
+        return true;
+    }
+    std::uint64_t Progress() const noexcept override { return Milestones; }
+    void Cancel() noexcept override { Cancelled = true; Pending = false; }
+};
+
+void StartExecution(LocalReplicationClient& client, IGRuntime& display, IScene& view,
+                    bool& executing, std::string& error) {
+    if (!client.NeedsExecution()) return;
+    Check(!executing && !client.HasControl(), "Repeated startup or premature control");
+    Check(!display.IsScriptExecutionEnabled(), "Client execution began before scene assembly");
+    std::string early;
+    Check(!client.ExecutionStarted(early) && !early.empty() && client.NeedsExecution(),
+          "Accepted readiness before Runtime startup");
+    view.SetSimulationEnabled(true);
+    Check(display.BeginExecution(error), error);
+    display.SetInputEnabled(false);
+    executing = true;
+    Check(client.ExecutionStarted(error), error);
+    Check(!client.NeedsExecution() && !client.HasControl(), "Invalid post-execution state");
+}
+
+// Hold initial resources beyond the former admission timeout. Another
+// connected peer holds its initial ACK throughout the same interval.
+void CheckJoinProgress(const char* sdk) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    std::unique_ptr<IGRuntime> authority(Export(sdk)), display(Export(sdk));
+    std::string error;
+    Check(authority && display && authority->SetScriptExecutionDomain(ScriptExecutionDomain::Server, error) &&
+        display->SetScriptExecutionDomain(ScriptExecutionDomain::Client, error), "Cannot prepare test worlds: " + error);
+    auto* scene = authority->CreateScene("Server");
+    auto* view = display->CreateScene("Empty");
+    Check(scene && view, "Cannot create test scenes");
+    scene->SetSimulationEnabled(true);
+    auto* hero = scene->CreateGameObject("Start");
+    Check(hero && scene->BindObjectIdentity(hero, 11, error), error);
+    Register<Root>(*authority, "f1f170f1f170f1f170f1f170f1f170f1", "Root", hero);
+    for (int i = 0; i < 160; ++i)
+        Check(scene->CreateGameObject("Child" + std::to_string(i), hero), "Cannot create test node");
+    std::unique_ptr<IGRuntime> other(Export(sdk));
+    Check(other && other->SetScriptExecutionDomain(ScriptExecutionDomain::Client, error), error);
+    auto* otherView = other->CreateScene("Concurrent");
+    Check(otherView, "Cannot create concurrent client");
+    {
+        LocalReplicationServer server;
+        Resources resources;
+        resources.Hold = true;
+        bool executing = false;
+        LocalReplicationClient client;
+        Resources fastResources;
+        LocalReplicationClient fast;
+        bool fastExecuting = false;
+        ClientHostStatus fastStatus;
+        ReliableUdpLink silent;
+        Endpoint upstream{Session::IsPlayerFrame, Session::IsReplyFrame};
+        Endpoint downstream{Session::IsInputFrame, Session::IsRequestFrame};
+        Check(silent.Listen(0) && downstream.Link.Listen(0), "Cannot reserve loopback ports");
+        ServerHostLaunch launch;
+        launch.ListenHost = "127.0.0.1";
+        launch.Transport = "udp";
+        launch.InstanceID = "progress";
+        launch.Port = silent.Port();
+        silent.Close();
+        ResourceReference asset{"abc12345678901234567890123456789", 1};
+        const ClientHostLaunch join{launch.ListenHost, downstream.Link.Port(), "udp", launch.InstanceID, 1};
+        const ClientHostLaunch parallel{launch.ListenHost, launch.Port, "udp", launch.InstanceID, 3};
+        Check(server.Start(*authority, *scene, asset, launch, {}).State == ServerHostState::Starting, "Server start failed");
+        Check(upstream.Link.Connect(launch.Port) && silent.Connect(launch.Port), "Cannot connect relays");
+        Check(client.Start(*display, *view, asset, join, authority->GetProjectSettings().PhysicsBackend,
+                           {1, 1001}, &resources, error), error);
+        Check(authority->BeginExecution(error), error);
+        ServerHostStatus players;
+        ClientHostStatus connection;
+        Check(server.Send(ServerHostPhase::Starting, players, error), error);
+        const auto hello = Admission::Hello(Admission::HelloPrefix(launch.InstanceID, asset.Guid, asset.LocalID),
+                                           authority->GetProjectSettings().PhysicsBackend, {2, 1002});
+        const auto start = Clock::now();
+        unsigned sent = 0, stalledFrames = 0;
+        std::optional<Clock::time_point> loading;
+        std::uint64_t heldProgress = 0;
+        while (Clock::now() - start < 28s) {
+            Check(PumpServer(server, players, error), error);
+            Check(client.Receive(connection, error), error);
+            StartExecution(client, *display, *view, executing, error);
+            Check(client.Send(error), error);
+            if (loading) {
+                Check(fast.Receive(fastStatus, error), error);
+                StartExecution(fast, *other, *otherView, fastExecuting, error);
+                Check(fast.Send(error), error);
+            }
+            silent.Pump();
+            ReliableUdpEvent event;
+            while (silent.Poll(event)) {
+                if (event.Type == ReliableUdpEventType::Connected)
+                    Check(silent.Send(event.Peer, Frame(hello.begin(), hello.end())), silent.LastError());
+                else if (event.Type == ReliableUdpEventType::Disconnected)
+                    Check(false, "Waiting for a scene ACK disconnected an otherwise live peer");
+                else {
+                    ++stalledFrames;
+                    Check(stalledFrames <= 3 &&
+                          (stalledFrames == 2) == Admission::ReadControl(event.Data, Admission::Start).has_value(),
+                          "Unacknowledged page was resent or missed Start");
+                }
+            }
+            upstream.Pump();
+            downstream.Pump();
+            if (!resources.Loads || resources.Hold) {
+                Check(!view->GetChildCount() && !executing && players.Players <= 1 &&
+                      connection.State == ClientHostState::Connecting, "Premature scene preparation");
+            }
+            if (resources.Pending && resources.Hold) {
+                if (!loading) {
+                    loading = Clock::now();
+                    heldProgress = client.JoinProgress();
+                    Check(fast.Start(*other, *otherView, asset, parallel,
+                                     authority->GetProjectSettings().PhysicsBackend, {3, 1003}, &fastResources, error), error);
+                }
+                if (fastExecuting && fastStatus.State == ClientHostState::Connected &&
+                    hero->GetName() == "Start") {
+                    Check(otherView->FindChild("Start"), "Concurrent client missed the original tree");
+                    hero->SetName("CaughtUp");
+                }
+                Check(upstream.Frames.empty() && downstream.Frames.empty() && sent >= 4 &&
+                      downstream.Gameplay.empty() && downstream.Calls.empty() && !client.HasControl() &&
+                      client.JoinProgress() == heldProgress, "Gameplay or phantom progress while loading");
+                if (Clock::now() - *loading > 16s) {
+                    Check(otherView->FindChild("CaughtUp") && players.Players == 1,
+                          "A paused join blocked another client's admission or live updates");
+                    resources.Hold = false;
+                }
+            }
+            while (!upstream.Frames.empty()) {
+                downstream.Send(upstream.Frames.front());
+                upstream.Frames.pop_front();
+            }
+            while (!upstream.Gameplay.empty()) {
+                downstream.Send(upstream.Gameplay.front());
+                upstream.Gameplay.pop_front();
+            }
+            while (!downstream.Frames.empty()) {
+                upstream.Send(downstream.Frames.front());
+                downstream.Frames.pop_front();
+                ++sent;
+            }
+            Check(players.Players <= 2, "Silent peer was admitted");
+            if (connection.State == ClientHostState::Connected) break;
+            std::this_thread::sleep_for(5ms);
+        }
+        const auto* replica = view->FindChild("CaughtUp");
+        Check(stalledFrames == 3 && executing && fastExecuting && players.Players == 2 &&
+              connection.State == ClientHostState::Connected && sent > 4 && replica &&
+              replica->GetChildCount() == 160, "Join timed out or missed a catch-up change");
+    }
+    Check(other->EndExecution(error) && display->EndExecution(error) && authority->EndExecution(error), error);
+    std::cout << "PASS multi-page scene, pause over 15 seconds, concurrent stall isolated, catch-up before Ready\n";
+}
+
+void CheckInterruptedJoin(const char* sdk) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    std::unique_ptr<IGRuntime> authority(Export(sdk));
+    std::string error;
+    Check(authority && authority->SetScriptExecutionDomain(ScriptExecutionDomain::Server, error), error);
+    auto* scene = authority->CreateScene("Empty");
+    Check(scene, "Missing authority scene");
+    scene->SetSimulationEnabled(true);
+    ReliableUdpLink port;
+    Check(port.Listen(0), port.LastError());
+    ServerHostLaunch launch;
+    launch.ListenHost = "127.0.0.1";
+    launch.Transport = "udp";
+    launch.InstanceID = "empty";
+    launch.Port = port.Port();
+    port.Close();
+    const ResourceReference asset{"abc12345678901234567890123456789", 1};
+    LocalReplicationServer server;
+    Check(server.Start(*authority, *scene, asset, launch, {}).State == ServerHostState::Starting,
+          "Empty server failed");
+    Check(authority->BeginExecution(error), error);
+    ServerHostStatus players;
+    Check(server.Send(ServerHostPhase::Starting, players, error), error);
+    enum class Case { Missing, Disconnect, StaleComplete, StaleResume, Reconnect };
+    std::optional<Admission::Token> previous;
+    for (auto test : {Case::Missing, Case::Disconnect, Case::StaleComplete, Case::StaleResume, Case::Reconnect}) {
+        std::unique_ptr<IGRuntime> display(Export(sdk));
+        Check(display && display->SetScriptExecutionDomain(ScriptExecutionDomain::Client, error), error);
+        auto* view = display->CreateScene("Client");
+        Check(view, "Missing empty client");
+        Endpoint upstream{Session::IsPlayerFrame, Session::IsReplyFrame};
+        Endpoint downstream{Session::IsInputFrame, Session::IsRequestFrame};
+        Check(upstream.Link.Connect(launch.Port) && downstream.Link.Listen(0), "Missing empty scene relay");
+        const ClientHostLaunch join{launch.ListenHost, downstream.Link.Port(), "udp", launch.InstanceID, 1};
+        ClientHostStatus status;
+        Resources resources;
+        resources.Fail = test == Case::Missing;
+        resources.Hold = test == Case::Disconnect;
+        bool executing = false;
+        {
+            LocalReplicationClient client;
+            Check(client.Start(*display, *view, asset, join, authority->GetProjectSettings().PhysicsBackend,
+                               {1, 1001 + static_cast<unsigned>(test)}, &resources, error), error);
+            auto tick = [&] {
+                Check(PumpServer(server, players, error), error);
+                Check(client.Receive(status, error), error);
+                StartExecution(client, *display, *view, executing, error);
+                Check(client.Send(error), error);
+                upstream.Pump();
+                downstream.Pump();
+                std::this_thread::sleep_for(1ms);
+            };
+            auto take = [&](Endpoint& from) {
+                const auto end = Clock::now() + 3s;
+                while (from.Frames.empty() && Clock::now() < end) tick();
+                Check(!from.Frames.empty(), "Missing empty scene control or frame");
+                auto frame = std::move(from.Frames.front());
+                from.Frames.pop_front();
+                return frame;
+            };
+            upstream.Send(take(downstream));
+            downstream.Send(take(upstream)); // Server-assigned seat for this login attempt.
+            const auto start = take(upstream);
+            const auto token = Admission::ReadControl(start, Admission::Start);
+            Check(token && (!previous || token->Connection != previous->Connection),
+                  "Reconnect reused a scene transfer");
+            downstream.Send(start);
+            downstream.Send(take(upstream)); // Even an empty tree needs a real page and ACK.
+            upstream.Send(take(downstream));
+            const auto complete = take(upstream);
+            Check(Admission::ReadControl(complete, Admission::Complete) == token &&
+                  !display->IsScriptExecutionEnabled() && !resources.Loads && !players.Players,
+                  "Empty scene bypassed the final ACK");
+            downstream.Send(test == Case::StaleComplete ?
+                Admission::Control(Admission::Complete, *previous) : complete);
+            if (test == Case::StaleResume || test == Case::Reconnect) {
+                const auto resume = take(downstream);
+                Check(Admission::ReadControl(resume, Admission::ClientSceneReady) == token && executing &&
+                      !client.HasControl() && !players.Players, "Empty scene skipped startup");
+                upstream.Send(test == Case::StaleResume ?
+                    Admission::Control(Admission::ClientSceneReady, *previous) : resume);
+                if (test == Case::Reconnect) {
+                    downstream.Send(take(upstream));
+                    upstream.Send(take(downstream));
+                    downstream.Send(take(upstream)); // READY
+                    const auto end = Clock::now() + 3s;
+                    while (upstream.Gameplay.empty() && Clock::now() < end) tick();
+                    Check(!upstream.Gameplay.empty(), "No first player roster");
+                    downstream.Send(upstream.Gameplay.front());
+                    upstream.Gameplay.pop_front();
+                    while (status.State != ClientHostState::Connected && Clock::now() < end) tick();
+                    Check(status.State == ClientHostState::Connected && players.Players == 1 &&
+                          !client.HasControl() && !view->GetChildCount(),
+                          "Empty scene did not complete catch-up or granted invalid control");
+                }
+            } else {
+                bool failed = false;
+                const auto end = Clock::now() + 3s;
+                while (!failed && Clock::now() < end) {
+                    downstream.Link.Pump();
+                    failed = !PumpClient(client, status, error);
+                    if (test == Case::Disconnect && resources.Pending) downstream.Link.Close();
+                    std::this_thread::sleep_for(1ms);
+                }
+                const auto expected = test == Case::Missing ? "missing local fixture" :
+                    test == Case::Disconnect ? "Game UDP" : "unexpected scene Complete";
+                Check(failed && resources.Cancelled && !client.NeedsExecution() &&
+                      !display->IsScriptExecutionEnabled() && error.find(expected) != error.npos,
+                      "Interrupted transfer was not cancelled: " + error);
+            }
+            previous = token;
+            // Retire this relay on the server. Wait for its explicit terminal
+            // event before asking the next connection to reuse the same seat.
+            if (test != Case::StaleResume) upstream.Send(Frame{0});
+            bool dropped = false;
+            const auto end = Clock::now() + 3s;
+            while (!dropped && Clock::now() < end) {
+                upstream.Link.Pump();
+                ReliableUdpEvent event;
+                while (upstream.Link.Poll(event))
+                    if (event.Type == ReliableUdpEventType::Disconnected) dropped = true;
+                Check(PumpServer(server, players, error), error);
+                if (test != Case::Reconnect) Check(!players.Players, "Invalid peer was admitted");
+                std::this_thread::sleep_for(1ms);
+            }
+            Check(dropped && !players.Players, "Interrupted seat was not retired");
+        }
+        Check(resources.Cancelled, "Destroyed client retained a resource session");
+        if (executing) Check(display->EndExecution(error), error);
+    }
+    Check(authority->EndExecution(error), error);
+    std::cout << "PASS missing resource, paused disconnect, stale Complete and Resume, empty scene reconnect\n";
+}
+
 void Run(const char* sdk, bool malformedInput) {
     std::unique_ptr<IGRuntime> authority(Export(sdk)), display(Export(sdk));
     Check(authority && display, "Cannot load Runtime");
@@ -530,13 +882,14 @@ void Run(const char* sdk, bool malformedInput) {
     auto* view = display->CreateScene("Test");
     Check(scene && view, "Cannot create scenes");
     scene->SetSimulationEnabled(true);
-    view->SetSimulationEnabled(true);
+    Resources resources;
+    const auto backend = authority->GetProjectSettings().PhysicsBackend;
     auto* hero = scene->CreateGameObject("Hero");
     Check(scene->BindObjectIdentity(hero, 11, error), error);
-    auto* controls = view->CreateGameObject("Hero");
-    Check(view->BindObjectIdentity(controls, 11, error), error);
-    Attach<Root>(*authority, hero, "f1f170f1f170f1f170f1f170f1f170f1", "Root");
-    Attach<Controller>(*display, controls, "f1f170f1f170f1f170f1f170f1f170f2", "Controller");
+    constexpr auto controllerType = "f1f170f1f170f1f170f1f170f1f170f2";
+    Register<Root>(*authority, "f1f170f1f170f1f170f1f170f1f170f1", "Root", hero);
+    Register<Controller>(*authority, controllerType, "Controller", hero);
+    Register<Controller>(*display, controllerType, "Controller");
 
     Endpoint upstream{Session::IsPlayerFrame, Session::IsReplyFrame};
     Endpoint downstream{Session::IsInputFrame, Session::IsRequestFrame};
@@ -560,7 +913,7 @@ void Run(const char* sdk, bool malformedInput) {
         LocalReplicationServer oldServer;
         LocalReplicationClient oldClient;
         Check(oldServer.Start(*authority, *scene, asset, oldLaunch, {}).State == ServerHostState::Failed &&
-              !oldClient.Start(*display, *view, asset, oldJoin, error), "Framework accepted a TCP endpoint");
+              !oldClient.Start(*display, *view, asset, oldJoin, backend, {1, 1001}, &resources, error), "Framework accepted a TCP endpoint");
         constexpr auto invalid = "192.0.2.999";
         LocalReplicationServer rejectedServer;
         LocalReplicationClient rejectedClient;
@@ -568,7 +921,7 @@ void Run(const char* sdk, bool malformedInput) {
               "Bad direct address fell back to a local listener");
         auto invalidJoin = join;
         invalidJoin.Host = invalid;
-        Check(!rejectedClient.Start(*display, *view, asset, invalidJoin, error) && !error.empty(),
+        Check(!rejectedClient.Start(*display, *view, asset, invalidJoin, backend, {1, 1001}, &resources, error) && !error.empty(),
               "Bad direct address fell back to a local connection");
         error.clear();
     }
@@ -579,8 +932,10 @@ void Run(const char* sdk, bool malformedInput) {
         if (malformedInput) client.EnableLatencyMeasurement(true);
         Check(server.Start(*authority, *scene, asset, launch, direct).State == ServerHostState::Starting, "Server start failed");
         Check(upstream.Link.Connect(launch.Port), upstream.Link.LastError());
-        Check(client.Start(*display, *view, asset, join, error), error);
-        Check(authority->BeginExecution(error) && display->BeginExecution(error), error);
+        Check(client.Start(*display, *view, asset, join, backend, {1, 1001}, &resources, error), error);
+        Check(authority->BeginExecution(error), error);
+        bool executing = false;
+        Check(view->GetChildCount() == 0, "Client populated the scene before the first batch");
         ServerHostStatus players;
         ClientHostStatus connection;
         Check(server.Send(ServerHostPhase::Starting, players, error), error);
@@ -591,33 +946,57 @@ void Run(const char* sdk, bool malformedInput) {
                 Check(server.Send(ServerHostPhase::Serving, players, error), error);
             }
             Check(client.Receive(connection, error), error);
-            Advance(*display, 1, &client);
+            StartExecution(client, *display, *view, executing, error);
+            if (connection.State == ClientHostState::Connected) Advance(*display, 1, &client);
+            else Check(client.Send(error), error);
             upstream.Pump();
             downstream.Pump();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         };
-        auto receive = [&](Endpoint& end, bool gameplay = false) {
+        auto receive = [&](Endpoint& end, bool gameplay = false,
+                           std::source_location caller = std::source_location::current()) {
             auto& frames = gameplay ? end.Gameplay : end.Frames;
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
             while (frames.empty() && std::chrono::steady_clock::now() < until) tick();
-            Check(!frames.empty(), gameplay ? "Missing gameplay frame" : "Missing world frame");
+            Check(!frames.empty(), std::string(&end == &upstream ? "Server" : "Client") +
+                (gameplay ? " missing gameplay frame" : " missing world frame") +
+                " at line " + std::to_string(caller.line()));
             auto frame = std::move(frames.front());
             frames.pop_front();
             return frame;
         };
         upstream.Send(receive(downstream)); // Hello
-        downstream.Send(receive(upstream)); // Original snapshot
+        downstream.Send(receive(upstream)); // Assigned seat
+        const auto firstStart = receive(upstream);
+        const auto first = Admission::ReadControl(firstStart, Admission::Start);
+        Check(first && first->Sequence == 1, "Missing Start");
+        downstream.Send(firstStart);
+        const auto original = receive(upstream);
+        downstream.Send(original);
         const auto retired = receive(downstream);
+        Check(client.JoinProgress() == 1, "Missing first admission progress");
+        downstream.Send(original);
+        Check(receive(downstream) == retired && client.JoinProgress() == 1,
+              "Duplicate batch renewed admission progress or changed the ACK");
         auto* root = hero->GetComponent<Root>();
         Check(root != nullptr, "Missing replication root");
-        root->Revoked = true;
+        // Commit a real script ownership change before releasing the held ACK.
+        root->RevokeOwner = true;
+        Advance(*authority);
         upstream.Send(retired);
+        const auto replacementStart = receive(upstream);
+        const auto next = Admission::ReadControl(replacementStart, Admission::Start);
+        Check(next && next->Epoch > first->Epoch && next->Connection == first->Connection,
+              "No new epoch for replacement baseline");
+        downstream.Send(replacementStart);
         const auto replacement = receive(upstream);
-        Check(!players.Players, "A retired snapshot admitted the player");
+        Check(!players.Players && !resources.Loads && !view->GetChildCount(),
+              "A retired snapshot admitted the player or created a scene");
         upstream.Send(retired); // Must not unlock the replacement or queue another copy.
         downstream.Send(replacement);
         const auto current = receive(downstream);
-        Check(current != retired && !players.Players && connection.State == ClientHostState::Connecting,
+        Check(current != retired && client.JoinProgress() == 2 && !players.Players &&
+              connection.State == ClientHostState::Connecting,
               "Client did not await confirmation of the replacement");
         Check(!client.RoundTripMilliseconds() && downstream.Frames.empty(),
               "RTT traffic started before admission");
@@ -625,24 +1004,43 @@ void Run(const char* sdk, bool malformedInput) {
         Check(!root->Occupant && upstream.Gameplay.empty() && downstream.Gameplay.empty() &&
               upstream.Calls.empty() && downstream.Calls.empty(),
               "Gameplay started before admission");
-        // A change between building the replacement and confirming it must
-        // arrive after READY even when the current ACK is repeated.
-        hero->SetName("AfterSnapshot");
+        // The initial ACK only unlocks Complete. Keep a later live delta
+        // outstanding across the independent input and command checks below.
+        hero->SetName("DuringJoin");
         upstream.Send(current);
         upstream.Send(current);
-        downstream.Send(receive(upstream)); // Admission
-        downstream.Send(receive(upstream)); // Delta
-        const auto delta = receive(downstream);
+        const auto complete = receive(upstream);
+        Check(Admission::ReadControl(complete, Admission::Complete) == next && !resources.Loads &&
+              !view->GetChildCount() && !executing && !players.Players, "Incorrect Complete boundary");
+        downstream.Send(complete);
+        const auto ready = receive(downstream);
+        Check(Admission::ReadControl(ready, Admission::ClientSceneReady) == next && resources.Loads &&
+              executing && !players.Players && !client.HasControl(), "Client resumed before startup");
+        upstream.Send(ready);
+        downstream.Send(receive(upstream)); // CatchUp
+        const auto caughtUp = receive(downstream);
         auto* replica = display->QuerySceneObjectByFileID(view, 11);
-        Check(replica && replica->GetName() == "AfterSnapshot" && players.Players == 1 &&
-              connection.State == ClientHostState::Connected, "Missed change after replacement");
+        Check(replica && replica->GetName() == "DuringJoin" && !players.Players &&
+              !client.HasControl(), "Missed change or premature admission while catching up");
+        hero->SetName("AfterSnapshot");
+        upstream.Send(caughtUp);
+        upstream.Send(caughtUp);
+        const auto admitted = receive(upstream);
+        Check(Admission::ReadControl(admitted, Admission::Ready).has_value(), "Missing admission");
+        downstream.Send(admitted);
+        downstream.Send(receive(upstream)); // Live
+        const auto delta = receive(downstream);
+        Check(replica->GetName() == "AfterSnapshot" && players.Players == 1 &&
+              !client.HasControl() && connection.State == ClientHostState::Connecting,
+              "Missed live change or exposed admission before the first roster");
         // Hold the world ACK while control, input and the result of a successful
         // simulation step make a complete round trip. Replay the same jump.
         auto* controller = replica->GetComponent<Controller>();
         Check(controller != nullptr, "Missing controls");
-        Check(!controller->Local && !controller->Sent && controller->EarlyAttempt && !controller->EarlyAccepted &&
+        Check(!controller->Local && !controller->Updated && !controller->Sent &&
+              controller->EarlyAttempt && !controller->EarlyAccepted &&
               downstream.Gameplay.empty() && downstream.Calls.empty(), "Client submitted before admission");
-        upstream.Send(current); // Duplicate initial ACK while the delta is outstanding.
+        upstream.Send(caughtUp); // A duplicate final ACK cannot release a live frame.
         Frame input;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (controller->Latest.Action != 8 && std::chrono::steady_clock::now() < deadline) {
@@ -656,7 +1054,7 @@ void Run(const char* sdk, bool malformedInput) {
                 upstream.Send(input);
             }
         }
-        Check(root->Occupant && root->Occupant == controller->Local && controller->Sent &&
+        Check(client.HasControl() && root->Occupant && root->Occupant == controller->Local && controller->Sent &&
               root->Jumps == 1 && root->JumpDirection == 1.f && controller->Latest.Step > 0 &&
               controller->Latest.Action == 8 && controller->Latest.YawDegrees == 23.f,
               "Input or motion stalled behind the world ACK");
@@ -829,9 +1227,9 @@ void Run(const char* sdk, bool malformedInput) {
                   controller->Estimate.RoundTripMilliseconds >= 30 && !client.RoundTripMilliseconds(),
                   "The ordered link lost a held probe or mixed up a clock and the HUD");
             root->Timing = controller->Timing = false;
-            auto nextData = [&](Endpoint& from) {
+            auto nextData = [&](Endpoint& from, std::source_location caller = std::source_location::current()) {
                 for (;;) {
-                    auto bytes = receive(from);
+                    auto bytes = receive(from, false, caller);
                     if (!Session::IsClockFrame(bytes)) return bytes;
                     (&from == &upstream ? downstream : upstream).Send(bytes);
                 }
@@ -921,10 +1319,15 @@ void Run(const char* sdk, bool malformedInput) {
         if (!malformedInput) {
             downstream.Link.Close();
             const auto stop = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            bool checking = false;
             while (PumpClient(client, connection, error)) {
-                Check(std::chrono::steady_clock::now() < stop, "Client did not observe closed link");
-                std::this_thread::yield();
+                if (client.CheckingReplacement()) checking = true;
+                const auto deadline = checking ? stop + std::chrono::seconds(2) : stop;
+                Check(!client.Replaced() && std::chrono::steady_clock::now() < deadline,
+                      "Client did not observe closed link or classified unknown disconnect as replacement");
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
+            Check(checking, "Disconnected client skipped independent replacement inquiry");
             Check(error.starts_with("Game UDP 127.0.0.1:" + std::to_string(join.Port) + ": ") &&
                   !client.RoundTripMilliseconds(), "Disconnect lost endpoint or left old latency sample visible");
         }
@@ -946,8 +1349,32 @@ void Run(const char* sdk, bool malformedInput) {
 }
 }
 
+void CheckLifecycle(const char* sdk);
+void CheckPressure(const char* sdk);
+void CheckPopulation(const char* sdk);
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--lifecycle") {
+            CheckLifecycle(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--pressure") {
+            CheckPressure(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--population") {
+            CheckPopulation(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--interrupted") {
+            CheckInterruptedJoin(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::string_view(argv[1]) == "--progress") {
+            CheckJoinProgress(argv[2]);
+            return 0;
+        }
         if (argc == 4 && std::string_view(argv[1]) == "--version-check") {
             CheckModule(argv[2], MultiplayerDriver::Framework);
             CheckModule(argv[3], MultiplayerDriver::VersionMismatch);

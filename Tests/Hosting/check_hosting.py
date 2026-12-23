@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 
-from package_layout import LOGIC, LINUX, MAC, NO_WINDOW, RUNTIME, SDL
+from package_layout import LOGIC, LINUX, MAC, NO_WINDOW, RUNTIME, SDL, client_manifest
 
 LOOPBACK = "127.0.0.1"
 TOKEN = secrets.token_hex(32)
@@ -110,7 +110,9 @@ def invalid_packages(server, port):
             path = root / "Game" / file
             before = path.read_bytes()
             config = json.loads(before)
-            if value is None:
+            if field == "Headless" and value is False:
+                config = client_manifest(config)
+            elif value is None:
                 del config[field]
             else:
                 config[field] = value

@@ -7,6 +7,7 @@
 
 namespace {
 using namespace std::chrono_literals;
+using GPlayer::JoinWait;
 using GPlayer::MultiplayerHud;
 using GRuntime::RuntimeInputViewportMetrics;
 using GRuntime::UIDebugDrawList;
@@ -100,6 +101,118 @@ void Placement(RuntimeInputViewportMetrics metrics) {
     Check(!hud.Draw(metrics, {}), "zero viewport");
 }
 
+void Waiting(RuntimeInputViewportMetrics metrics) {
+    using Action = JoinWait::Action;
+    MultiplayerHud hud, other;
+    auto& wait = hud.Wait;
+    auto now = JoinWait::Time{};
+    auto key = [&](SDL_Scancode code, bool repeat = false, SDL_WindowID window = 7) {
+        SDL_Event event{};
+        event.type = SDL_EVENT_KEY_DOWN;
+        event.key.windowID = window;
+        event.key.scancode = code;
+        event.key.repeat = repeat;
+        return wait.HandleEvent(event, 7, metrics, now);
+    };
+    auto draw = [&]() {
+        const auto* list = hud.Draw(metrics, {});
+        Check(list && !list->Triangles.empty(), "missing wait HUD");
+        return *list;
+    };
+    const auto normal = draw();
+    wait.Update(now, 0);
+    wait.Update(now += 14999ms, 0);
+    Check(!wait.Visible() && key(SDL_SCANCODE_RETURN) == Action::None, "premature reminder");
+    wait.Update(now, 3);
+    wait.Update(now += 14s, 3);
+    wait.Update(now, 2);
+    Check(!wait.Visible(), "new progress did not postpone reminder");
+    wait.Update(now += 1s, 3);
+    Check(wait.Visible() && !other.Wait.Visible(), "deadline or per-client isolation");
+    const auto prompt = draw();
+    Check(!Same(normal, prompt) && prompt.Triangles.size() < 16384, "missing or oversized reminder");
+    // Independent checks for all four labels, in physical pixels.
+    auto ink = [&](int x, int y, int width, int height) {
+        return std::ranges::count_if(prompt.Triangles, [&](const auto& triangle) {
+            const auto p = triangle.A;
+            return p.X >= x && p.X < x + width && p.Y >= y && p.Y < y + height;
+        });
+    };
+    Check(ink(436, 284, 408, 36) > 40 && ink(436, 332, 408, 27) > 180 &&
+          ink(604, 390, 128, 42) > 40 && ink(744, 390, 100, 42) > 20, "missing reminder text");
+    hud.Reset();
+    for (int i = 0; i < 1000; ++i) wait.Update(now += 1min, 3);
+    wait.Update(now, 4);
+    Check(wait.Visible() && Same(prompt, draw()), "idle, suspension or progress stacked/dismissed reminder");
+    Check(key(SDL_SCANCODE_ESCAPE) == Action::None && key(SDL_SCANCODE_RETURN, true) == Action::None &&
+          key(SDL_SCANCODE_SPACE, false, 8) == Action::None && wait.Visible(), "unintended keyboard choice");
+    Check(key(SDL_SCANCODE_RETURN) == Action::Continue && !wait.Visible() && Same(normal, draw()),
+        "default choice did not restore HUD");
+    wait.Update(now += 14999ms, 4);
+    Check(!wait.Visible(), "continue did not reset reminder");
+    wait.Update(now += 1ms, 4);
+    Check(wait.Visible() && key(SDL_SCANCODE_RIGHT) == Action::None && !Same(prompt, draw()),
+        "missing focus indication");
+    key(SDL_SCANCODE_LEFT);
+    key(SDL_SCANCODE_TAB);
+    Check(key(SDL_SCANCODE_SPACE) == Action::Exit && !wait.Visible() &&
+        key(SDL_SCANCODE_RETURN) == Action::None, "explicit keyboard exit");
+}
+
+void WaitClicks(RuntimeInputViewportMetrics metrics) {
+    using Action = JoinWait::Action;
+    MultiplayerHud hud;
+    auto& wait = hud.Wait;
+    auto now = JoinWait::Time{};
+    wait.Update(now, 0);
+    wait.Update(now += 15s, 0);
+    metrics.ContentRect.Position = {20, 30};
+    metrics.SafeArea = {{60, 70}, {960, 540}};
+    metrics.RenderSize = {2560, 1440};
+    metrics.PixelRatio = 2.5f;
+    const auto* overlay = hud.Draw(metrics, {});
+    Check(overlay && overlay->Triangles.size() < 32768, "DPI reminder draw cost");
+    for (const auto& t : overlay->Triangles)
+        for (const auto p : {t.A, t.B, t.C})
+            Check(p.X >= 80 && p.X <= 2000 && p.Y >= 80 && p.Y <= 1160, "prompt outside safe area");
+    // Safe center (540,340), 1.25 logical pixels per UI unit.
+    auto mouse = [&](SDL_EventType type, float x, Uint8 button = SDL_BUTTON_LEFT, SDL_MouseID id = 1) {
+        SDL_Event e{};
+        e.type = type;
+        e.button.windowID = 7;
+        e.button.which = id;
+        e.button.button = button;
+        e.button.x = x;
+        e.button.y = 404;
+        return wait.HandleEvent(e, 7, metrics, now);
+    };
+    constexpr auto down = SDL_EVENT_MOUSE_BUTTON_DOWN, up = SDL_EVENT_MOUSE_BUTTON_UP;
+    constexpr float keep = 575, exit = 733;
+    Check(mouse(up, exit) == Action::None && mouse(down, exit, SDL_BUTTON_RIGHT) == Action::None &&
+          mouse(up, exit, SDL_BUTTON_RIGHT) == Action::None, "unpaired release or secondary click");
+    mouse(down, 100);
+    Check(mouse(up, exit) == Action::None, "outside click");
+    mouse(down, keep);
+    Check(mouse(up, exit) == Action::None, "drag between actions");
+    mouse(down, exit);
+    SDL_Event lost{};
+    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+    lost.window.windowID = 7;
+    wait.HandleEvent(lost, 7, metrics, now);
+    Check(mouse(up, exit) == Action::None, "lost focus retained pending click");
+    mouse(down, keep);
+    Check(mouse(up, keep, SDL_BUTTON_LEFT, 2) == Action::None && mouse(up, keep) == Action::Continue &&
+          !wait.Visible(), "DPI continue click or mixed pointers");
+    wait.Update(now += 15s, 0);
+    mouse(down, exit);
+    wait.Finish();
+    Check(!wait.Visible() && mouse(up, exit) == Action::None, "late click survived admission");
+    wait.Update(now, 0);
+    wait.Update(now += 15s, 0);
+    mouse(down, exit);
+    Check(mouse(up, exit) == Action::Exit && !wait.Visible(), "DPI exit click");
+}
+
 #if defined(_WIN32) || defined(__APPLE__)
 void Name(RuntimeInputViewportMetrics metrics) {
     MultiplayerHud hud;
@@ -137,10 +250,12 @@ int main() {
         FrameTiming();
         Samples(metrics);
         Placement(metrics);
+        Waiting(metrics);
+        WaitClicks(metrics);
 #if defined(_WIN32) || defined(__APPLE__)
         Name(metrics);
 #endif
-        std::cout << "PASS multiplayer HUD timing, samples, reset, scale, placement\n";
+        std::cout << "PASS multiplayer HUD timing, samples, placement, join reminder, keyboard and clicks\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << '\n';

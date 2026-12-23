@@ -1,12 +1,16 @@
 #pragma once
+#include "Admission.h"
 #include <GameSproutHost/ClientHostApi.h>
 #include <GameSproutHost/ServerHostApi.h>
+#include <RuntimeProjectSettings.h>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace GPlayer {
+class IJoinResources;
 
 // Both executables make the same choice. A DLL that supplies project entry
 // points retains control of its transport. Never combine two host protocols.
@@ -38,7 +42,16 @@ public:
     ~LocalReplicationClient();
     bool Start(GRuntime::IGRuntime&, GRuntime::IScene&,
                const GRuntime::ResourceReference&, const GameSproutHost::ClientHostLaunch&,
-               std::string& error);
+               GRuntime::PhysicsBackend backend, Admission::Login login, IJoinResources* resources, std::string& error);
+    bool CheckingReplacement() const noexcept;
+    bool Replaced() const noexcept;
+    // Resources are borrowed until destruction. Only new milestones advance
+    // progress. Waiting never times out the connection or the resource jobs.
+    std::uint64_t JoinProgress() const noexcept;
+    // BeginExecution belongs to the owner, once, between these two calls.
+    bool NeedsExecution() const noexcept;
+    bool ExecutionStarted(std::string& error);
+    bool HasControl() const noexcept;
     void CancelInput();
     // Disabled by default. Measures an admitted, application-level round trip
     // across the full game link, including both host ticks.

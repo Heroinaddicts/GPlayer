@@ -21,6 +21,8 @@ class Display final : public GameSproutFramework::ClientScript<Vitals> {
     }
     void Update(GRuntime::IGRuntime*, float) override {
         auto* root = GetGameObject();
+        if (_health < 0 && (!root->FindChild("BatchChild0") || !root->FindChild("BatchChild128")))
+            throw std::runtime_error("First client update ran before all initial batches arrived");
         auto* left = root->FindChild("Left");
         auto* right = root->FindChild("Right");
         auto* one = left ? left->FindChild("Marker") : nullptr;

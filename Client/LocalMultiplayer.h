@@ -13,6 +13,7 @@ struct LocalClientOptions {
     bool Enabled = false;
     GameSproutHost::ClientHostLaunch Launch;
     std::string_view ServerName;
+    Admission::Login Login;
 
     bool Parse(std::string_view argument, std::string& error);
     bool Validate(bool headless, std::string& error) const;
@@ -32,13 +33,24 @@ class LocalMultiplayer {
     std::chrono::steady_clock::time_point _ProjectSampleTime{};
     std::string _Command;
     std::string _ConnectedLine;
+    std::string _ReplacementLine;
+    std::string _ProgressPrefix;
+    std::chrono::steady_clock::time_point _NextProgress{};
 
     bool Apply(const GameSproutHost::ClientHostStatus&, std::string& error);
 public:
     bool Resolve(void* library, const GameSproutHost::ClientHostLaunch&, std::string& error);
     bool Prepare(GRuntime::IGRuntime&, GRuntime::IScene&,
-        const GRuntime::ResourceReference&, const GameSproutHost::ClientHostLaunch&, std::string& error);
+        const GRuntime::ResourceReference&, const GameSproutHost::ClientHostLaunch&,
+        GRuntime::PhysicsBackend backend, Admission::Login login, IJoinResources* resources, std::string& error);
+    bool CheckingReplacement() const noexcept { return _Replication && _Replication->CheckingReplacement(); }
+    bool Replaced() const noexcept { return _Replication && _Replication->Replaced(); }
     bool UsesReplication() const { return _Replication != nullptr; }
+    bool Connected() const { return _Connected; }
+    std::uint64_t JoinProgress() const noexcept;
+    bool NeedsExecution() const noexcept;
+    bool ExecutionStarted(std::string& error);
+    bool HasControl() const noexcept;
     void EnableLatencyMeasurement(bool enabled);
     std::optional<double> RoundTripMilliseconds() const;
     void CancelInput();

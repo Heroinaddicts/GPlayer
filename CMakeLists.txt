@@ -55,12 +55,16 @@ if(NOT GAMESPROUT_SERVER_ONLY)
     target_link_libraries(GPlayer PRIVATE ObjectDocument::ObjectDocument
         PreparedResources::PreparedResources GRuntime::GRuntimeApi ${player_sdl})
     if(TARGET GPlayerReplication)
+        if(NOT TARGET Foundation::StandaloneTask)
+            include("${CMAKE_CURRENT_LIST_DIR}/../Foundation/StandaloneTask/StandaloneTask.cmake")
+        endif()
         target_compile_definitions(GPlayer PRIVATE GPLAYER_LOCAL_MULTIPLAYER=1)
-        target_link_libraries(GPlayer PRIVATE GameSproutHost::Api GPlayerReplication)
+        target_link_libraries(GPlayer PRIVATE GameSproutHost::Api GPlayerReplication Foundation::StandaloneTask)
         add_library(GameSproutMultiplayerHud STATIC
             Client/MultiplayerHud.h Client/MultiplayerHud.cpp
             Client/MultiplayerHudName.h Client/MultiplayerHudName.cpp)
         target_link_libraries(GameSproutMultiplayerHud PUBLIC GRuntime::GRuntimeApi)
+        include("${CMAKE_CURRENT_LIST_DIR}/Client/JoinWait.cmake")
         if(WIN32)
             target_link_libraries(GameSproutMultiplayerHud PRIVATE gdi32 user32)
         elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -68,7 +72,8 @@ if(NOT GAMESPROUT_SERVER_ONLY)
                 "-framework CoreText" "-framework CoreGraphics" "-framework CoreFoundation")
         endif()
         target_link_libraries(GPlayer PRIVATE GameSproutMultiplayerHud)
-        target_sources(GPlayer PRIVATE Client/LocalMultiplayer.h Client/LocalMultiplayer.cpp)
+        target_sources(GPlayer PRIVATE Client/LocalMultiplayer.h Client/LocalMultiplayer.cpp
+            Client/JoinResources.h Client/JoinResources.cpp)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
         set_target_properties(GPlayer PROPERTIES
@@ -119,7 +124,8 @@ if(TARGET GPlayerReplication AND NOT GRUNTIME_STATIC)
         target_link_libraries(GameSproutServer PRIVATE winhttp)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Threads REQUIRED)
-        target_sources(GameSproutServer PRIVATE Platforms/Linux/HostingHttp.cpp Platforms/Linux/HostingHttp.h)
+        target_sources(GameSproutServer PRIVATE Platforms/Linux/HostingHttp.cpp Platforms/Linux/HostingHttp.h
+            Platforms/Linux/ReplicationWire.cpp)
         target_link_libraries(GameSproutServer PRIVATE Threads::Threads)
         set_target_properties(GameSproutServer PROPERTIES
             BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")

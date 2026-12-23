@@ -1,5 +1,6 @@
 #pragma once
 
+#include "JoinWait.h"
 #include "RuntimeRenderApi.h"
 #include <chrono>
 #include <optional>
@@ -10,6 +11,7 @@ namespace GPlayer {
 // Owned by one windowed test client. No scene objects, input or project assets.
 class MultiplayerHud {
 public:
+    JoinWait Wait;
     void SetServerName(std::string_view utf8);
     void Presented(std::chrono::steady_clock::time_point now);
     void Reset();
@@ -28,11 +30,13 @@ private:
         float X = 0, Y = 0, Scale = 0;
         float NameSpace = 0;
         bool Stacked = false;
+        JoinWait::Layout Prompt;
         bool operator==(const Layout&) const = default;
     } _Last;
     std::string _ServerName;
     std::size_t _StaticTriangles = 0;
     int _FpsLabel = -1, _RttLabel = -1;
+    JoinWait::Action _Highlight = JoinWait::Action::None;
     GRuntime::UIDebugDrawList _DrawList;
 };
 }

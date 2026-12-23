@@ -43,18 +43,26 @@ int main() {
 
         using namespace GPlayer::Admission;
         const auto prefix = HelloPrefix("match", "scene", 4);
-        Check(prefix == "GS.REPL.2 match scene 4 ", "Unexpected admission version");
+        Check(prefix == "GS.REPL.4 match scene 4 ", "Unexpected admission version");
+        constexpr Login login{UINT64_MAX, 4294967297ULL};
         for (auto backend : {Backend::Jolt, Backend::PhysX}) {
-            const auto hello = Hello(prefix, backend, 2);
-            const auto request = ParseHello(prefix, hello, 32);
-            Check(request && request->Backend == backend && request->Seat == 2, "Lost backend or seat");
-            Check(!ParseHello(HelloPrefix("other", "scene", 4), hello, 32), "Wrong instance admitted");
-            Check(!ParseHello(HelloPrefix("match", "scene", 5), hello, 32), "Wrong scene admitted");
+            const auto hello = Hello(prefix, backend, login);
+            const auto request = ParseHello(prefix, hello);
+            Check(request && request->Backend == backend && request->Identity == login, "Lost backend or login");
+            Check(!ParseHello(HelloPrefix("other", "scene", 4), hello), "Wrong instance admitted");
+            Check(!ParseHello(HelloPrefix("match", "scene", 5), hello), "Wrong scene admitted");
         }
-        for (const char* suffix : {"", "Jolt", "Jolt ", "Jolt 0", "Jolt 02", "Jolt 33",
-                                   "Jolt 3 ", "Jolt 3x", "Physx 2", "PhysX 4294967296", "Other 2",
-                                   "Jolt 234567890123456789"}) {
-            Check(!ParseHello(prefix, prefix + suffix, 32), "Invalid physics hello accepted");
+        const auto assignment = Assign(login, 513);
+        Check(ReadSeat(assignment, login) == 513 && !ReadSeat(assignment, {login.PlayerId, 2}) &&
+              !ReadSeat(assignment, {1, login.Attempt}) && !ReadSeat(assignment + "0 ", login),
+              "Stale or malformed assignment");
+        Check(ReadQuery(prefix, Query(prefix, login)) == login &&
+              !ParseHello(prefix, Query(prefix, login)), "Replacement query admitted a player");
+        for (const char* suffix : {"", "Jolt", "Jolt ", "Jolt 0 1", "Jolt 02 1", "Jolt 33",
+                                   "Jolt 3 ", "Jolt 3x 2", "Physx 2 1", "PhysX 0 0", "Other 2 1",
+                                   "Jolt 1 0", "Jolt 1 01", "Jolt 1 1 ", "Jolt 1 1 1",
+                                   "PhysX 18446744073709551616 1", "Jolt 1 18446744073709551616"}) {
+            Check(!ParseHello(prefix, prefix + suffix), "Invalid physics hello accepted");
         }
         std::cout << "PASS physics launch options and admission grammar\n";
         return 0;

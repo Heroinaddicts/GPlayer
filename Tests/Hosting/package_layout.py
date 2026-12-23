@@ -15,7 +15,19 @@ SDL = "libSDL3.0.dylib" if MAC else "SDL3.dll"
 GRHI = "libGRHI.dylib" if MAC else "GRHI.dll"
 
 
-def stage(directory: Path, exe: Path, logic: Path, *, game=None):
+def client_manifest(server, *, scene_mesh=None):
+    """Only clients carry the direct dependency graph of these test assets."""
+    if server["Headless"] is not True or any("Dependencies" in a for a in server["Artifacts"]):
+        raise ValueError("Expected a headless package without client dependencies")
+    client = dict(server, Headless=False, Artifacts=[])
+    for item in server["Artifacts"]:
+        ref = {key: item[key] for key in ("Guid", "LocalID")}
+        deps = [dict(scene_mesh)] if scene_mesh and ref in server["Scenes"] else []
+        client["Artifacts"].append(dict(item, Dependencies=deps))
+    return client
+
+
+def stage(directory: Path, exe: Path, logic: Path, *, game=None, scene_mesh=None):
     binary = resources = directory
     if MAC and game is not None:
         contents = directory / "GPlayer.app/Contents"
@@ -30,7 +42,6 @@ def stage(directory: Path, exe: Path, logic: Path, *, game=None):
     if game is not None:
         shutil.copytree(game, resources / "Game", ignore=shutil.ignore_patterns("Server.json"))
         manifest = resources / "Game/Player.json"
-        config = json.loads(manifest.read_bytes())
-        config["Headless"] = False
+        config = client_manifest(json.loads(manifest.read_bytes()), scene_mesh=scene_mesh)
         manifest.write_text(json.dumps(config), encoding="utf-8")
     return binary / exe.name

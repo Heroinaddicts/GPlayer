@@ -5,13 +5,28 @@ enable_testing()
 include("../../HostApi.cmake")
 include("../../../Foundation/StandaloneNet/StandaloneNet.cmake")
 add_subdirectory("../../../GameSproutFramework" Framework)
-add_executable(ReplicationAdmissionChecks AdmissionChecks.cpp
+add_executable(ReplicationAdmissionChecks AdmissionChecks.cpp MultiplayerChecks.cpp
     ../../Client/LocalMultiplayer.cpp ../../Replication/LocalReplication.cpp
         ../../Replication/ReliableUdpLink.cpp)
 target_link_libraries(ReplicationAdmissionChecks PRIVATE GameSproutHost::Api GameSproutFramework::Replication Foundation::StandaloneNet)
 add_test(NAME Player.ReplicationAdmission COMMAND ReplicationAdmissionChecks
     "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
-set_tests_properties(Player.ReplicationAdmission PROPERTIES TIMEOUT 20)
+set_tests_properties(Player.ReplicationAdmission PROPERTIES TIMEOUT 45)
+add_test(NAME Player.ReplicationLifecycle COMMAND ReplicationAdmissionChecks
+    --lifecycle "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+set_tests_properties(Player.ReplicationLifecycle PROPERTIES TIMEOUT 35)
+add_test(NAME Player.ReplicationPressure COMMAND ReplicationAdmissionChecks
+    --pressure "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+set_tests_properties(Player.ReplicationPressure PROPERTIES TIMEOUT 35)
+add_test(NAME Player.ReplicationPopulation COMMAND ReplicationAdmissionChecks
+    --population "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+set_tests_properties(Player.ReplicationPopulation PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
+add_test(NAME Player.ReplicationJoinProgress COMMAND ReplicationAdmissionChecks
+    --progress "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+set_tests_properties(Player.ReplicationJoinProgress PROPERTIES TIMEOUT 40)
+add_test(NAME Player.ReplicationInterruptedJoin COMMAND ReplicationAdmissionChecks
+    --interrupted "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
+set_tests_properties(Player.ReplicationInterruptedJoin PROPERTIES TIMEOUT 30)
 
 add_library(ReplicationMarker SHARED ReplicationMarker.cpp)
 add_library(InvalidReplicationMarker SHARED ReplicationMarker.cpp)

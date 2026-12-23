@@ -69,12 +69,12 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 | --- | --- |
 | `GameSproutServer.exe` | 以 `--hosted` 启动。Framework 服务端可追加 `--direct-ipv4=A.B.C.D` 指定监听地址。从 EXE 路径定位包，不依赖当前目录。 |
 | `GRuntime.dll` 及 SDK 运行依赖 | 匹配架构、配置和 Runtime ABI。 |
-| `GameLogic.dll` | 必需 `GetGameSproutGameLogic`。内置复制由脚本工具另行导出 `GetGameSproutFrameworkReplicationVersion`，返回 [ReplicationModuleVersion](../../../GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h) 的当前值 2。编辑器的自定义 Host 构建要求同一 DLL 同时提供服务端和客户端入口。 |
+| `GameLogic.dll` | 必需 `GetGameSproutGameLogic`。内置复制由脚本工具另行导出 `GetGameSproutFrameworkReplicationVersion`，返回 [ReplicationModuleVersion](../../../GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h) 的当前值 3。编辑器的自定义 Host 构建要求同一 DLL 同时提供服务端和客户端入口。 |
 | `Game/Server.json` | 仅含 `{"buildId":"b102","hostProtocol":1}` 这两个字段。按项目替换构建 ID，应与 Hosting 注册值一致。 |
-| `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。 |
+| `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。Prefab 主产物的 `SourcePath` 为区分大小写的 Assets 相对路径，例如 `Prefabs/Character.prefab`。 |
 | `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置版本 3，顶层 `PhysicsBackend` 必填，取值为 `Jolt` 或 `PhysX`。启动时必须能解析并加载首个启用场景。 |
 
-工程用 Runtime ABI 8、脚本 ABI 19 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
+工程用 Runtime ABI 10、脚本 ABI 20 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
 
 ## 启动时选择物理后端
 
@@ -84,9 +84,29 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 
 Runtime 接受设置后，宿主向标准输出单独写一行 `PhysicsBackend=Jolt` 或 `PhysicsBackend=PhysX`。客户端入场回执仍须匹配完整的 `GS_CLIENT_CONNECTED` 行。服务器仍通过原 HTTP 控制面上报就绪、心跳和错误，启动参数和报告不携带额外的 Hosting 字段。
 
-内置复制通过可靠有序 UDP 发送 `GS.REPL.2 <实例 ID> <场景 GUID> <场景 LocalID> <实际物理后端> <席位>`。服务器先核对后端，再分配席位并发送初始快照。后端不一致时回复 `GS.REPL.2 PHYSICS_BACKEND_MISMATCH`，客户端报错退出，服务器人数不变。客户端确认首个快照后，服务器才回复 `GS.REPL.2 READY`。自定义 Host 继续使用项目自己的入场协议。
+内置复制由启动方提供 `--player-id` 和 `--login-attempt`，均为无前导零的非零十进制 64 位无符号整数。玩家 ID 跨重连稳定，每次启动的尝试号都要重新生成。`--client-index` 只标识本次启动的进程。自定义 Host 继续使用自己的入场协议，`ClientHostLaunch` 布局不变。
 
-双后端构建在 [check_replication.py](check_replication.py) 的常规参数后加 `--physics-backends` 单独复测。脚本检查平台默认值，再用临时包验证两种项目设置和双向启动覆盖。每轮先拒绝后端不同的客户端，再用同一席位重试并加入第二个客户端，核对人数和项目文件内容。
+1. 内置客户端通过可靠有序 UDP 发送 `GS.REPL.4 <实例 ID> <场景 GUID> <场景 LocalID> <选定物理后端> <玩家 ID> <尝试号>`。服务器核对实例、场景、物理后端及格式。后端不同会回复 `GS.REPL.4 PHYSICS_BACKEND_MISMATCH`，原连接不受影响。当前没有账号鉴权，仅在可信调试网络使用。
+2. 服务器按接收顺序受理登录。按需分配席位，在线人数可超过启动器本次创建的进程数。同 ID 新尝试受理成功后，立即撤销旧连接并关闭，回复新端 `GS.REPL.4 ASSIGNED <玩家 ID> <尝试号> <席位>`。新端核对身份和尝试号后才使用这个席位开始同步。替换中的旧代次输入、回执和消息全部作废。
+3. 旧客户端收到匹配自身连接的断线通知后，丢弃尚未处理的旧场景页和消息，用独立短连接向原实例查询 `CHECK_REPLACEMENT`。查询携带同一实例、场景、玩家 ID 和旧尝试号，不能占席或触发登录。服务器在本世界内保留最近两分钟、至多 65536 条替换凭据，这个预算只影响退出归因。当前尝试和记录中已替换的尝试不得重复登录。仅在两秒内收到匹配的 `REPLACED` 回执，旧进程才打印 `GS_CLIENT_REPLACED <ClientIndex> <InstanceID> <PlayerId> <LoginAttempt>` 并正常退出。缺少证据时保留原连接错误。两秒只约束断线后的原因查询，入场等待仍按下文处理。
+
+单机、自定义 Host 客户端和服务器照常加载首场景。内置复制客户端只解析配置，从包清单取场景标识，使用空场景连接。服务器在分配席位后发送 `START`，再按页发送可见场景树。客户端只暂存值并逐页确认。服务器收到有效末页确认后发送 `COMPLETE`。客户端暂停本连接的逻辑收包，通过本地资源任务读取所需依赖，随后应用项目设置，分帧装配场景并启动物理。成功后同步恢复已缓存的接收消息，发送 `CLIENT_SCENE_READY`。服务器交付暂停期间的变化，客户端成功应用后确认追平，服务器才计入人数并回复 `READY`。这四种场景控制帧使用 `GS.REPL.4` 前缀，控制名后跟一个空格和四个大端 UInt64，依次是世界、连接、轮次和页序号。
+
+等待期间底层网络接收、发送、可靠 UDP 确认、心跳和断线检测继续工作。资源准备和入场期间，复制宿主按阶段限制游戏输入、命令和请求。客户端收到 `READY` 后继续等待首份完整玩家名册，校验本机玩家 ID 后才恢复正常帧循环并报告 `GS_CLIENT_CONNECTED`。此时允许本机尚无角色。仅本机角色和控制权均有效时开放输入。断线会结束本次会话，重连使用新的连接标识重新申请席位。
+
+客户端在准入前通过标准输出发送 `GS_CLIENT_SYNC_PROGRESS <ClientIndex> <InstanceID> <序号>`。序号是单调递增的十进制无符号 64 位整数，记录首次收页、本地资源读取、场景装配、启动、追平和首次名册分批接收等有效进展。首批立即报告 1，后续最多每秒一条，序号可跳增。重复包、空闲等待和入场后更新都不产生进度。启动器收到 `GS_CLIENT_CONNECTED <ClientIndex> <InstanceID>` 才确认入场。
+
+场景树包含本地资源引用。宿主在开包时校验 Prefab 路径并建立内存索引。路径缺失、重复或包含绝对路径、反斜线、空段、`.`、`..` 时开包失败。运行中查询路径只读取索引，产物从本机包内按 GUID 与 LocalID 加载。缺失时报告错误，无网络下载。
+
+同一连接最多有一批场景树等待确认。等待时长只用于提醒，用户未选择退出时继续同步，不因入场耗时断开连接。重复回执不能推进下一页。待确认期间该连接保留自己的基线，其余连接独立前进。单连接每次分发最多 24 条消息，已处理字节达到 512 KiB 后留到下次继续，单条合法大消息可完整处理。业务请求及客户端事件、回复仍有每次 8 次的回调上限。
+
+双后端构建在 [check_replication.py](check_replication.py) 的常规参数后加 `--physics-backends` 单独复测。脚本检查平台默认值，再用临时包验证两种项目设置和双向启动覆盖。每轮先拒绝后端不同的客户端，再用同一玩家身份重试并加入第二个客户端，核对人数和项目文件内容。
+
+### 自定义协议和玩家事件
+
+`READY` 入队且服务器提交入席后，指定的服务器脚本收到本世界的首次连接或重连事件。成功顶号只通知重连。替换尝试最终失败时，原本在线的身份只收到一次离线事件。断线时撤销旧句柄，正常排空在释放世界前通知。服务器按批发送名册，客户端完成首批并确认本机身份后可接收自定义消息，无需等到角色授权。上下行身份取自当前连接，单播和广播按接收者有序交付。脚本事务拒绝时取消该次暂存的消息。
+
+[入场测试](../ReplicationAdmission/CMakeLists.txt) 的 `Player.ReplicationLifecycle` 覆盖真实 UDP 和双端脚本，检查大包与小包回显、替换、加载中断和排空。旧端停泵积压首批、追平或实时场景页后再恢复时，分别核对替换回执与普通断开的区别。`Player.ReplicationPopulation` 在同一监听下使用独立的可靠 UDP 客户端、Framework 会话和空场景，不启动客户端物理或渲染，在 33、256、513 人仍同时在线时分别替换一个身份。另一个中继客户端作为第 514 人加入，核对首份玩家名册的分批接收、重复页进度和完整准入。真实进程的退出回执另见 [SceneSync](../../../Tests/SceneSynchronization/README.md)。各项分别记录结果。
 
 ## 自定义 Host 接入
 
@@ -132,13 +152,13 @@ Framework 本机联调使用回环可靠 UDP。远程游戏只使用明文可靠
 
 ```text
 GameSproutServer --hosted --direct-ipv4=10.0.0.5
-GPlayer.exe --multiplayer --host=192.0.2.5 --port=18103 --transport=udp --instance=inst-1 --client-index=2
+GPlayer.exe --multiplayer --host=192.0.2.5 --port=18103 --transport=udp --instance=inst-1 --client-index=2 --player-id=10002 --login-attempt=4051
 ```
 
 - `--direct-ipv4` 只用于服务端。远程调试默认显式传 `--direct-ipv4=0.0.0.0`，监听所有 IPv4 网卡。指定单网卡时只绑定该地址。本机调试省略参数，仍监听 `127.0.0.1`。Hosting 控制通道始终使用回环地址。Windows 三进程测试分别让两名客户端连接 `127.0.0.1` 和 `127.0.0.2`，核对同一个通配监听的服务端报告两人入场。
 - 内置复制在默认回环地址或指定 IPv4 上绑定失败时，统一上报 `stage=bind`、`code=REPLICATION_BIND_FAILED`，然后退出。该错误码只表示绑定失败。Hosting 仅在实例尚未就绪、且复核本次实际监听地址和端口仍被占用时，才可在允许范围内另选端口重新启动。游戏服进程不会自行换号或换地址。
 - 多人客户端要求一个 `--host`，它就是实际连接目标。本机使用 `--host=127.0.0.1`。地址需为四段十进制 IPv4，不带前导零或端口。第一段范围为 1 到 223，最后一段不能是 255。环境变量不改变地址。
-- 参数缺失、重复、格式非法、远程使用 TCP 或自定义 Host 时均报错。绑定失败、连接失败、连接中断或准入超时均终止本次启动，禁止改连回环或切换到 SSH。客户端的 UDP 错误包含目标地址、端口和失败原因。单机拒绝多人参数。
+- 参数缺失、重复、格式非法、远程使用 TCP 或自定义 Host 时均报错。绑定失败、连接失败或真实连接中断均终止本次启动，禁止改连回环或切换到 SSH。客户端的 UDP 错误包含目标地址、端口和失败原因。单机拒绝多人参数。
 
 仅有窗口的多人 Player 可指定一个 `--server-name=<名称>`。它只影响 HUD，不能用来指定连接地址。Windows 入口从宽字符参数转成 UTF-8，保留中文、空格和补充平面字符。参数通过独立参数项传递，无需拼装 shell 命令。更新此契约时同步部署 Editor、Player、Server 与远程调试启动器。
 
@@ -163,7 +183,7 @@ ctest --test-dir "$work/check" -C Release -R '^Player\.FrameworkReplication$' --
 
 Windows 分别占用默认回环地址 `127.0.0.1` 和指定地址 `127.0.0.2` 的游戏端口，核对两次 Server 都在就绪前上报 `bind/REPLICATION_BIND_FAILED` 并以退出码 1 结束。随后在同一游戏端口上区分两个回环地址。`127.0.0.1` 持续监听以检测误连，`127.0.0.2` 先拒绝连接，再启动真实 Server。首次失败须报告目标和套接字错误，第二次须收到首帧和准入确认，停服后连接中断并退出，全程没有连接到 `127.0.0.1` 的该端口。该用例不访问外网。
 
-`ServerFixture --replication` 在运行前生成场景，含相机、Hero，以及服务器初始化时会删除的作者子节点 StartupOnly。`check_replication.py` 仅在服务器工作目录写操作序号。客户端没有这个文件，两次入场都必须在首个回调看不到 StartupOnly。客户端首次收到的生命值分别是 100 和 90，之后两个客户端都要收到 80、70、60。验证每个进程的完整读数序列及退出码，详见[验收记录和故障定位](../../../../Documents/GameSproutFramework/Replication.md)。
+`ServerFixture --replication` 在运行前生成场景，含相机、Hero、129 个分批传输的子节点，以及服务器初始化时会删除的作者子节点 StartupOnly。`check_replication.py` 仅在服务器工作目录写操作序号，移除客户端包的首场景文件并保留清单。未入场即停止时不执行首场景逻辑，两次成功入场都必须在首个回调看不到 StartupOnly，首次更新时已收到头尾子节点。客户端首次收到的生命值分别是 100 和 90，之后两个客户端都要收到 80、70、60。验证每个进程的完整读数序列及退出码，详见[验收记录和故障定位](../../../../Documents/GameSproutFramework/Replication.md)。
 
 用于迭代时可向 [check_replication.py](check_replication.py) 传 `--logic` 指向由本夹具生成的 DLL，以替代 `--compiler`。正式验收应使用编译器路径，覆盖脚本生成、运行和传输。单独跑本测试时保留 `--no-tests=error`，以免遗漏编译器参数后空跑。
 
