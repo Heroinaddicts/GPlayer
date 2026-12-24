@@ -3,6 +3,7 @@
 #include "SceneTransfer.h"
 #include "../Client/JoinResources.h"
 #include "ReliableUdpLink.h"
+#include "../../Tools/FrameTiming.h"
 #include <GameSproutFramework/Players.h>
 #include <GameSproutFramework/Replication.h>
 #include <GameSproutFramework/ReplicationApi.h>
@@ -130,6 +131,9 @@ public:
         if (now - _Sent >= Expiry) return;
         _Received = now;
         _Sample = std::chrono::duration<double, std::milli>(now - _Sent).count();
+        // Record accepted samples once, not every frame that displays them.
+        GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/hud_rtt_us",
+            std::chrono::duration_cast<std::chrono::microseconds>(now - _Sent).count());
     }
 
     std::optional<double> Sample() const noexcept {
@@ -892,9 +896,10 @@ bool LocalReplicationClient::Receive(ClientHostStatus& status, std::string& erro
     auto& state = *_Impl;
     if (state.Ticking) return Failure(error, "Client replication tick already running");
     TickScope scope(state.Ticking);
+    GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/receive");
     if (CheckingReplacement()) return state.PollReason(error);
     if (!state.Resources) return Failure(error, "Replication client is not running");
-    if (!state.Dispatch(error) || !state.AdvancePreparation(error)) return state.CheckDisconnect(error);
+    if (!state.Dispatch(error)) return state.CheckDisconnect(error);
     if (state.Connected() && state.Pending == Impl::Work::None &&
         !state.World.DispatchMessages(0, error)) {
         state.Stop();
@@ -912,17 +917,21 @@ bool LocalReplicationClient::Receive(ClientHostStatus& status, std::string& erro
 }
 
 bool LocalReplicationClient::Impl::Dispatch(std::string& error) {
+    GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/dispatch");
     if (Pending == Work::None && (Current == Stage::CatchUp || Current == Stage::Active) &&
         !World.RefreshClient(error)) return false;
     Channel.Pump();
     if (!TransportAlive(error)) return false;
+    // An earlier blocked slice may have queued script messages. Finish it
+    // and dispatch those messages before polling the resumed link again.
+    if (Pending != Work::None) return AdvancePreparation(error);
     Event event;
     // One client link: leave the remainder in the link's bounded queue.
     // This also defers object changes sent after the last processed reply.
-    unsigned replies = 0;
+    unsigned events = 0, replies = 0;
     ReceiveBudget budget;
     MessageBudget messages;
-    while (budget.Available() && messages.Available() && replies < CallsPerTick && Channel.Poll(event)) {
+    while (budget.Available() && messages.Available() && events + replies < CallsPerTick && Channel.Poll(event)) {
         budget.Consume(event.Data);
         if (event.Type == EventType::Disconnected) return Terminal(event, error);
         if (!TransportAlive(error)) return false;
@@ -982,7 +991,7 @@ bool LocalReplicationClient::Impl::Dispatch(std::string& error) {
         if (Session::IsEventFrame(event.Data)) {
             if (Current != Stage::Active) return Failure(error, "Event before admission");
             if (!World.ApplyEventFrame(event.Data, error)) return false;
-            ++replies;
+            ++events;
             continue;
         }
         if (Session::IsClockFrame(event.Data)) {
@@ -998,7 +1007,45 @@ bool LocalReplicationClient::Impl::Dispatch(std::string& error) {
         }
         const auto before = JoinProgress;
         if (!SceneFrame(event.Data, error)) return false;
-        if (Pending != Work::None || before != JoinProgress) break;
+        if (Pending != Work::None) {
+            if (Current == Stage::Active) {
+                GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/live_page", 1);
+            }
+            // An already resident Live page can commit now. Keep the outer
+            // tick guard and the same byte, message and callback budgets.
+            if (!AdvancePreparation(error)) return false;
+            if (Current == Stage::Active && Pending == Work::None) {
+                if (!messages.Count) continue;
+                // Custom messages dispatch once, at the end of Receive.
+                // An event or reply after the page must not overtake them.
+                GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/script_stop", 1);
+                break;
+            }
+        }
+        if (Pending != Work::None || before != JoinProgress) {
+            GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/page_stop", 1);
+            break;
+        }
+    }
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/frames", budget.Frames);
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/bytes", budget.BytesRead);
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/events", events);
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/replies", replies);
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/custom", messages.Count);
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/custom_bytes", messages.BytesRead);
+    if (!budget.Available() || !messages.Available() || events + replies >= CallsPerTick) {
+        GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/budget_stop", 1);
+        if (!budget.Available()) {
+            GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/budget_transport", 1);
+        }
+        if (!messages.Available()) {
+            const bool full = messages.Count >= CallsPerTick ||
+                              messages.Count >= GameSproutFramework::MaxMessageDispatchCount;
+            GAMESPROUT_CSV_FRAME_COUNT(Player, full ? "player/net/budget_custom" : "player/net/budget_reserve", 1);
+        }
+        if (events + replies >= CallsPerTick) {
+            GAMESPROUT_CSV_FRAME_COUNT(Player, "player/net/budget_callbacks", 1);
+        }
     }
     return true;
 }
@@ -1007,6 +1054,7 @@ bool LocalReplicationClient::Send(std::string& error) {
     auto& state = *_Impl;
     if (state.Ticking) return Failure(error, "Client replication tick already running");
     TickScope scope(state.Ticking);
+    GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/send");
     if (CheckingReplacement() || Replaced()) return true;
     if (!state.Resources) return Failure(error, "Replication client is not running");
     if (!state.TransportAlive(error)) return state.CheckDisconnect(error);

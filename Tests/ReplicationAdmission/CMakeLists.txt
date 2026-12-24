@@ -12,6 +12,13 @@ target_link_libraries(ReplicationAdmissionChecks PRIVATE GameSproutHost::Api Gam
 add_test(NAME Player.ReplicationAdmission COMMAND ReplicationAdmissionChecks
     "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
 set_tests_properties(Player.ReplicationAdmission PROPERTIES TIMEOUT 45)
+if(WIN32)
+    add_test(NAME Player.ReplicationFrameTiming COMMAND "${CMAKE_COMMAND}"
+        "-DCHECKS=$<TARGET_FILE:ReplicationAdmissionChecks>"
+        "-DSDK=$<TARGET_FILE_DIR:GRuntime::GRuntime>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/FrameTiming.cmake")
+    set_tests_properties(Player.ReplicationFrameTiming PROPERTIES TIMEOUT 60)
+endif()
 add_test(NAME Player.ReplicationLifecycle COMMAND ReplicationAdmissionChecks
     --lifecycle "$<TARGET_FILE_DIR:GRuntime::GRuntime>")
 set_tests_properties(Player.ReplicationLifecycle PROPERTIES TIMEOUT 35)

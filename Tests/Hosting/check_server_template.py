@@ -60,7 +60,7 @@ def check(root):
     wire_header = wire_api.read_text()
     wire_literal = re.search(r'#define\s+GPLAYER_REPLICATION_WIRE_TAG\s+"GS\.REPL\.(\d+)"', wire_header)
     wire = f"GS.REPL.{wire_literal[1]}\0".encode("ascii")
-    assert wire == b"GS.REPL.4\0"
+    assert wire == b"GS.REPL.6\0"
     names = {"GameSproutServer", "libGRuntime.so"}
 
     def contents():
@@ -106,6 +106,8 @@ def check(root):
         run(label, declaration + "\n" + fake(payload, kind, ".gswire"), message, emit_wire=False)
     run("replace old unmarked pair", declaration)
     assert marker in contents()["GameSproutServer"] and wire in contents()["GameSproutServer"]
+    run("previous GS.REPL.5 wire cannot replace the current pair",
+        declaration + "\n" + fake(b"GS.REPL.5\0", section=".gswire"), "Incorrect .gswire", emit_wire=False)
     jolt, physx = root / "Jolt source", root / "PhysX source"
     for path in (jolt / "Build/CMakeLists.txt", physx / "physx/include/foundation/PxPhysicsVersion.h"):
         path.parent.mkdir(parents=True)
@@ -131,9 +133,11 @@ def check(root):
     api.write_text(header[:literal.start(1)] + str(next_version) + header[literal.end(1):])
     run("version from SDK header", declaration)
     assert changed in contents()["GameSproutServer"]
-    wire_api.write_text(wire_header[:wire_literal.start(1)] + "4" + wire_header[wire_literal.end(1):])
+    next_wire = str(int(wire_literal[1]) + 1)
+    wire_api.write_text(wire_header[:wire_literal.start(1)] + next_wire + wire_header[wire_literal.end(1):])
     run("wire version from host header", declaration)
-    assert b"GS.REPL.4\0" in contents()["GameSproutServer"] and changed in contents()["GameSproutServer"]
+    assert f"GS.REPL.{next_wire}\0".encode("ascii") in contents()["GameSproutServer"]
+    assert changed in contents()["GameSproutServer"]
 
 
 if __name__ == "__main__":

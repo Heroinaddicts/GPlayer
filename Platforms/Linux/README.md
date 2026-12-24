@@ -33,7 +33,7 @@ cmake -DBUILD_DIRECTORY="$work/build" \
 
 [共享 CMake 函数](../../../Tools/LinuxReplicationVersion.cmake) 从同一份公开头读取模块版本。`.gsrepl` 长 19 字节，依次为 ASCII 前缀 `GSREPL:`、左侧补零至 10 位的十进制版本号、`!` 和一个 NUL。
 
-[ReplicationWire.cpp](ReplicationWire.cpp) 只编入 Linux 服务端。它与握手及入场控制消息共用 [ReplicationWire.h](../../Api/ReplicationWire.h) 的协议标识。`.gswire` 当前为 10 字节，依次为 ASCII `GS.REPL.4` 和一个 NUL。项目自定义 Host 仍使用项目协议。
+[ReplicationWire.cpp](ReplicationWire.cpp) 只编入 Linux 服务端。它与握手及入场控制消息共用 [ReplicationWire.h](../../Api/ReplicationWire.h) 的协议标识。`.gswire` 当前为 10 字节，依次为 ASCII `GS.REPL.6` 和一个 NUL。`.gsrepl` 需同时标明复制模块 ABI 4。两项标记独立核对，任一不符都必须重建。项目自定义 Host 仍使用项目协议。
 
 [模板校验](CheckServerMarkers.cmake) 在 `strip --strip-unneeded` 后用 GNU `readelf -SW` 定位两节，每节都必须唯一、已分配、只读且不可执行，类型为 `PROGBITS`。脚本按文件偏移逐字节核对各节。其他位置的同名字符串无效。模板不额外附带版本文件。
 

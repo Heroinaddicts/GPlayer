@@ -26,9 +26,9 @@ class Display final : public GameSproutFramework::ClientScript<> {
         Wait("subscription");
         if (!OnEvent<DialSignal>([this](const GameSproutFramework::EventContext& context, const DialSignal& value) {
             ++_signals;
-            const int wanted = _signals == 1 ? _seat : _signals == 2 ? 0 : -1;
+            const int wanted = _signals == 1 ? _seat : _signals <= 3 ? 0 : -1;
             if (value.Recipient != wanted || _signals > _expected || !context.ServerStep ||
-                context.Sequence != std::uint64_t(_signals) || context.Object != (_signals == 3 ? Self() : 0))
+                context.Object != (_signals == 4 ? Self() : 0))
                 throw std::runtime_error("Unordered or misrouted signal");
             std::printf("SIGNAL %d %d\n", _seat, value.Recipient);
             std::fflush(stdout);

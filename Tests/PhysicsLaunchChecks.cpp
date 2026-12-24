@@ -43,16 +43,18 @@ int main() {
 
         using namespace GPlayer::Admission;
         const auto prefix = HelloPrefix("match", "scene", 4);
-        Check(prefix == "GS.REPL.4 match scene 4 ", "Unexpected admission version");
+        Check(prefix == "GS.REPL.6 match scene 4 ", "Unexpected admission version");
         constexpr Login login{UINT64_MAX, 4294967297ULL};
         for (auto backend : {Backend::Jolt, Backend::PhysX}) {
             const auto hello = Hello(prefix, backend, login);
             const auto request = ParseHello(prefix, hello);
             Check(request && request->Backend == backend && request->Identity == login, "Lost backend or login");
+            Check(!ParseHello(prefix, Hello("GS.REPL.5 match scene 4 ", backend, login)), "Old wire admitted");
             Check(!ParseHello(HelloPrefix("other", "scene", 4), hello), "Wrong instance admitted");
             Check(!ParseHello(HelloPrefix("match", "scene", 5), hello), "Wrong scene admitted");
         }
         const auto assignment = Assign(login, 513);
+        Check(!ReadSeat("GS.REPL.5 ASSIGNED " + Format(login) + " 513", login), "Old server assignment accepted");
         Check(ReadSeat(assignment, login) == 513 && !ReadSeat(assignment, {login.PlayerId, 2}) &&
               !ReadSeat(assignment, {1, login.Attempt}) && !ReadSeat(assignment + "0 ", login),
               "Stale or malformed assignment");

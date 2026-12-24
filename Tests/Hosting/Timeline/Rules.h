@@ -47,7 +47,9 @@ class Rules final : public GameSproutFramework::ServerScript<> {
             std::fflush(stdout);
         }
         if (!_announced && _done[1] && _done[2]) {
-            if (!Events().Broadcast(DialSignal{0}) || !Events().SendToObject(Self(), DialSignal{-1}))
+            // Two identical calls in one step must produce two deliveries on each visible client.
+            if (!Events().Broadcast(DialSignal{0}) || !Events().Broadcast(DialSignal{0}) ||
+                !Events().SendToObject(Self(), DialSignal{-1}))
                 throw std::runtime_error("Shared signals failed");
             _announced = true;
         }

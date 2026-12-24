@@ -8,6 +8,7 @@
 #include <GameSproutFramework/Replication.h>
 #include <GameSproutFramework/Scripts.h>
 #include <GRuntimeExport.h>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <deque>
@@ -61,14 +62,17 @@ using GameSproutFramework::Reply;
 using Frame = std::vector<std::uint8_t>;
 using Session = GameSproutFramework::ReplicationSession;
 constexpr int BurstSize = 17;
+constexpr int BeforeRename = 11;
+constexpr int BeforeSignals = 591;
 constexpr int Signals = 11;
+constexpr int SignalDeliveries = 2 * Signals;
 using DialStream = GameSproutFramework::CommandStream<Dial, SwitchState>;
 using StateSnapshot = GameSproutFramework::CommandSnapshot<SwitchState>;
 
-static_assert(sizeof(ReplicationWireTag) == 10 && std::string_view(ReplicationWireTag) == "GS.REPL.4");
-static_assert(Admission::Start == "GS.REPL.4 START " && Admission::Complete == "GS.REPL.4 COMPLETE ");
-static_assert(Admission::ClientSceneReady == "GS.REPL.4 CLIENT_SCENE_READY " && Admission::Ready == "GS.REPL.4 READY ");
-static_assert(Admission::Mismatch == "GS.REPL.4 PHYSICS_BACKEND_MISMATCH");
+static_assert(sizeof(ReplicationWireTag) == 10 && std::string_view(ReplicationWireTag) == "GS.REPL.6");
+static_assert(Admission::Start == "GS.REPL.6 START " && Admission::Complete == "GS.REPL.6 COMPLETE ");
+static_assert(Admission::ClientSceneReady == "GS.REPL.6 CLIENT_SCENE_READY " && Admission::Ready == "GS.REPL.6 READY ");
+static_assert(Admission::Mismatch == "GS.REPL.6 PHYSICS_BACKEND_MISMATCH");
 
 SwitchState Turn(const SwitchState& previous, const GameSproutFramework::CommandStep<Dial>& step) {
     auto result = previous;
@@ -165,6 +169,7 @@ public:
     float JumpDirection = 0;
     int Handled = 0;
     int ControlledCalls = 0;
+    bool SendMarker = false;
     bool Timing = false, DialEnabled = false, Emitted = false;
     GameSproutFramework::PeerTimingInfo Latency;
     GameSproutFramework::InputStepMapping Mapping;
@@ -216,6 +221,10 @@ public:
             Check(Stream.FixedUpdate(players, id, {}, Turn), "Missing server command stream");
     }
     void Update(IGRuntime*, float) override {
+        if (SendMarker) {
+            SendMarker = false;
+            Check(SendToClient(Players().PlayerId(Occupant), BeforeSignals, nullptr, 0), "Cannot queue marker");
+        }
         if (!DialEnabled || !Stream.Read(Players(), Self(), Snapshot) || Emitted ||
             Snapshot.ProcessedThrough != 2) return;
         Emitted = true;
@@ -242,21 +251,26 @@ public:
     GameSproutFramework::ServerTimeEstimate Estimate;
     DialStream Stream;
     StateSnapshot Snapshot;
-    int Received = 0;
+    int Received = 0, Markers = 0;
     std::string Rejection;
     GameSproutFramework::NetworkIdentity Identity;
     int Replies = 0;
     std::function<bool()> Nested;
     void OnCreate(IGRuntime*) override {
+        Check(RegistServerMessage(BeforeSignals, [this](const void*, int size) {
+            Ordered &= size == 0 && !Received;
+            ++Markers;
+        }), "Cannot subscribe to marker");
         EarlyAttempt = !Players().Local();
         EarlyAccepted = bool(Request(GateCall{-1, "early"}, [](Reply) {}));
     }
     void OnInitialized(IGRuntime*) override {
         Check(OnEvent<Signal>([this](const GameSproutFramework::EventContext& context, const Signal& signal) {
+            Ordered &= Markers == 1 && GetGameObject()->GetName() == "BeforeSignals";
+            const int expected = Received / 2 + 1;
             ++Received;
-            Check(signal.Code == Received && context.Sequence == std::uint64_t(Received) &&
-                  context.ServerStep && context.Object == (Received == 2 ? Self() : 0),
-                  "Missing, duplicate or misrouted signal");
+            Check(signal.Code == expected && context.ServerStep && context.Object == (expected == 2 ? Self() : 0),
+                  "Missing, extra or misrouted signal");
         }), "Cannot subscribe to signals");
     }
     void EarlyUpdate(IGRuntime*, float) override {
@@ -300,8 +314,9 @@ public:
         for (int i = 0; i < BurstSize; ++i) {
             auto pending = Request(GateCall{i, "gate"}, [this, i](Reply reply) {
                 const bool expected = i % 2 ? reply.Reason() == "TooFar" : reply.Accepted();
-                Ordered &= expected && i == Replies && GetGameObject()->GetName() == "AfterSnapshot";
-                if (i == 0 && Nested()) Ordered = false;
+                const auto name = i < BeforeRename ? "AfterSnapshot" : "GateChanged";
+                Ordered &= expected && i == Replies && GetGameObject()->GetName() == name;
+                if ((i == 0 || i == BeforeRename) && Nested()) Ordered = false;
                 ++Replies;
             });
             Check(bool(pending), pending.Error());
@@ -965,7 +980,32 @@ void Run(const char* sdk, bool malformedInput) {
             frames.pop_front();
             return frame;
         };
-        upstream.Send(receive(downstream)); // Hello
+        const auto hello = receive(downstream);
+        if (!malformedInput) {
+            // Replay the real client's hello on a separate link, changing only
+            // its wire version. It must not consume the current login attempt.
+            const std::string current(hello.begin(), hello.end());
+            Check(current.starts_with("GS.REPL.6 "), "Unexpected client handshake");
+            const auto old = "GS.REPL.5" + current.substr(current.find(' '));
+            ReliableUdpLink previous;
+            Check(previous.Connect(launch.Port), previous.LastError());
+            bool sent = false, closed = false;
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!closed && std::chrono::steady_clock::now() < until) {
+                tick();
+                previous.Pump();
+                ReliableUdpEvent event;
+                while (previous.Poll(event)) {
+                    Check(event.Type != ReliableUdpEventType::Frame, "Old wire received an admission frame");
+                    if (event.Type == ReliableUdpEventType::Connected) {
+                        Check(previous.Send(event.Peer, Frame(old.begin(), old.end())), previous.LastError());
+                        sent = true;
+                    } else closed = true;
+                }
+            }
+            Check(sent && closed && !players.Players, "Server did not reject GS.REPL.5 before admission");
+        }
+        upstream.Send(hello);
         downstream.Send(receive(upstream)); // Assigned seat
         const auto firstStart = receive(upstream);
         const auto first = Admission::ReadControl(firstStart, Admission::Start);
@@ -1135,13 +1175,18 @@ void Run(const char* sdk, bool malformedInput) {
             upstream.Send(delta);
             upstream.Send(delta);
             const auto change = receive(upstream);
-            // All replies preceded the rename on the wire. The client must not
-            // apply that world frame while earlier callbacks remain deferred.
-            upstream.ForwardCalls(downstream);
+            // Interleave a Live page inside the second eight-reply slice. Older
+            // callbacks must still see the old name, newer ones the committed
+            // rename, all within one shared per-tick callback budget.
+            for (int i = 0; i < BeforeRename; ++i) {
+                downstream.Send(upstream.Calls.front());
+                upstream.Calls.pop_front();
+            }
             downstream.Send(change);
-            downstream.Pump();
+            upstream.ForwardCalls(downstream);
             const auto replied = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-            while (downstream.Frames.empty() && std::chrono::steady_clock::now() < replied) {
+            while ((downstream.Frames.empty() || controller->Replies < BurstSize) &&
+                   std::chrono::steady_clock::now() < replied) {
                 const int before = controller->Replies;
                 tick();
                 Check(controller->Replies - before <= 8, "Too many callbacks in a single client tick");
@@ -1234,6 +1279,9 @@ void Run(const char* sdk, bool malformedInput) {
                     (&from == &upstream ? downstream : upstream).Send(bytes);
                 }
             };
+            root->SendMarker = true;
+            const auto marker = nextData(upstream);
+            Check(Session::IsCustomFrame(marker), "Missing script marker");
             root->DialEnabled = controller->DialEnabled = controller->SubmitDial = true;
             const auto command = nextData(downstream);
             const auto baseline = nextData(upstream);
@@ -1247,14 +1295,28 @@ void Run(const char* sdk, bool malformedInput) {
                   "Command applied twice or signal arrived before its result");
             downstream.Send(result);
             downstream.Send(result);
-            for (int i = 0; i < Signals; ++i) {
-                const auto signal = nextData(upstream);
+            // Hold events in the relay first. An unacknowledged scene change
+            // can prevent the authority from publishing object-scoped events.
+            std::array<Frame, Signals> signals;
+            for (auto& signal : signals) {
+                signal = nextData(upstream);
                 Check(Session::IsEventFrame(signal), "An ordered signal was skipped");
+            }
+            // The first signal must see both the marker and the new name.
+            hero->SetName("BeforeSignals");
+            const auto rename = nextData(upstream);
+            downstream.Send(marker);
+            downstream.Send(rename);
+            for (const auto& signal : signals) {
+                // Both sends enqueue complete messages. KCP only suppresses duplicate datagrams.
                 downstream.Send(signal);
                 downstream.Send(signal);
             }
-            for (int i = 0; i < 200 && controller->Received < Signals; ++i) tick();
-            Check(controller->Received == Signals && controller->Snapshot.State.Edges == 12 &&
+            for (int i = 0; i < 200 && controller->Received < SignalDeliveries; ++i) tick();
+            Check(controller->Markers == 1 && controller->Ordered,
+                  "An event crossed an earlier custom callback or uncommitted Live change");
+            upstream.Send(nextData(downstream)); // Live acknowledgement
+            Check(controller->Received == SignalDeliveries && controller->Snapshot.State.Edges == 12 &&
                   controller->Snapshot.ProcessedThrough == 2 && root->Snapshot.State.Edges == 12,
                   "Duplicate command, missed edge or event dispatch");
             std::cout << "Server RTT " << root->Latency.RoundTripMilliseconds << " ms, client RTT "
@@ -1303,7 +1365,7 @@ void Run(const char* sdk, bool malformedInput) {
             for (int i = 0; i < 40; ++i) tick();
             Check(players.Players == 1 && !root->Snapshot.ProcessedThrough && !root->Snapshot.State.Edges &&
                   !controller->Snapshot.ProcessedThrough && !controller->Snapshot.State.Edges &&
-                  controller->Received == Signals, "Retired command or state survived re-grant");
+                  controller->Received == SignalDeliveries, "Retired command or state survived re-grant");
             std::cout << "Expired edges corrected, old grant command and result ignored\n";
             root->DialEnabled = controller->DialEnabled = false;
             upstream.Send({0}); // Invalid data is not a valid duplicate ACK.
@@ -1380,12 +1442,13 @@ int main(int argc, char** argv) {
             CheckModule(argv[3], MultiplayerDriver::VersionMismatch);
             return 0;
         }
-        Check(argc == 2, "Missing Runtime SDK path");
+        Check(argc == 2 || (argc == 3 && std::string_view(argv[2]).starts_with("--frame-timing=")),
+              "Missing Runtime SDK path");
         LaunchArguments();
         Run(argv[1], false);
         Run(argv[1], true);
         std::cout << "PASS replacement, admission, ACKs, input, suspension, request and reply bursts, "
-                     "held movement, duplicate suppression, disconnect\n";
+                     "held movement, duplicate input suppression, repeated event delivery, disconnect\n";
         return 0;
     } catch (const std::exception& failure) {
         std::cerr << failure.what() << '\n';

@@ -41,10 +41,10 @@ def run(root, args, logic):
         for route in (r1, r2):
             disturb(route)
         for player in players:
-            (player.parent / "turn.txt").write_text("3", encoding="ascii")
-        a.expect("DONE 1 12 3")
-        b.expect("DONE 2 12 3")
-        finish(r2, b, 2, [2, 0, -1])
+            (player.parent / "turn.txt").write_text("4", encoding="ascii")
+        a.expect("DONE 1 12 4")
+        b.expect("DONE 2 12 4")
+        finish(r2, b, 2, [2, 0, 0, -1])
         count(1)
         # Reuse the seat, not the connection or script instance. A fresh
         # display must not observe the old events, clock, or submitted state.
@@ -57,7 +57,7 @@ def run(root, args, logic):
         turn.write_text("1", encoding="ascii")
         replacement.expect("DONE 2 12 1")
         finish(r3, replacement, 2, [2])
-        finish(r1, a, 1, [1, 0, -1])
+        finish(r1, a, 1, [1, 0, 0, -1])
         for route in (r1, r2, r3):
             assert route.dropped == route.duplicated == {"up": 1, "down": 1}, (
                 route.dropped, route.duplicated)
@@ -68,7 +68,7 @@ def run(root, args, logic):
     assert len({row[1] for row in authority if row[0] == "2"}) == 2, authority
     assert all(float(row[2]) > 0 for row in authority), authority
     print("PASS authority [seat, generation, measured RTT ms]", authority)
-    print("PASS paired transitions, authoritative results, exact remote sampling, private, broadcast,"
+    print("PASS paired transitions, authoritative results, exact remote sampling, private, two identical broadcasts,"
           " object events and seat reuse over reliable UDP")
 
 
