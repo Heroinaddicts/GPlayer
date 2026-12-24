@@ -267,6 +267,41 @@ void Scheduling() {
         Check(presented == fps && pumped >= 60, "Update count leaked into presentation rate");
     }
 }
+
+void BusyWindow() {
+    const FramePlan capped{true, true, 60};
+    for (const auto mode : {PresentationMode::Mailbox, PresentationMode::Immediate}) {
+        Check(capped.SkipBusySurface(true, mode), "Visible replicated simulation waited for a busy surface");
+        Check(!capped.SkipBusySurface(false, mode) &&
+              !FramePlan{true, true, 0}.SkipBusySurface(true, mode) &&
+              !FramePlan{false, true, 60}.SkipBusySurface(true, mode) &&
+              !FramePlan{true, false, 60}.SkipBusySurface(true, mode),
+              "Nonblocking policy escaped a running, paced multiplayer window");
+    }
+    Check(!capped.SkipBusySurface(true, PresentationMode::VSync) &&
+          !capped.SkipBusySurface(true, PresentationMode::Unavailable), "Lost swapchain pacing");
+
+    // A miss consumes a scheduled opportunity, not another game step or
+    // a presentation. Keep pumping at 60 Hz under a lower presentation cap.
+    const FramePlan background{true, true, 15};
+    FrameSchedule schedule;
+    FixedStepAccumulator simulation;
+    auto now = FrameSchedule::Time{};
+    unsigned frames = 0, polls = 0, draws = 0, steps = 0;
+    while (now < FrameSchedule::Time{} + 1s - 1us) {
+        ++polls;
+        if (schedule.Begin(now, background.Fps)) {
+            ++draws;
+            if (draws > 10 || !background.SkipBusySurface(true, PresentationMode::Mailbox)) ++frames;
+        }
+        const auto elapsed = schedule.Remaining(now);
+        Check(elapsed > 0ns && elapsed <= 17ms && polls < 80, "Missed surface busy loop");
+        now += elapsed;
+        steps += simulation.Advance(std::chrono::duration<double>(elapsed).count()).Steps;
+    }
+    Check(polls >= 60 && draws == 15 && frames == 5 && (steps == 59 || steps == 60),
+          "Busy surface changed timeout, presentation or simulation cadence");
+}
 }
 
 int main() {
@@ -276,6 +311,7 @@ int main() {
         Focus();
         Presentation();
         Scheduling();
+        BusyWindow();
         PredictionSteps();
         PredictionBetweenPresents();
 #if defined(_WIN32)

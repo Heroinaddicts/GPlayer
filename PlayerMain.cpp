@@ -295,7 +295,7 @@ void BindInputScene(PlayerSession& player, IScene* scene) {
     if (player.InputViewportSceneID != (scene ? scene->GetInstanceID() : 0)) PublishInputViewport(player, scene);
 }
 
-bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool& presented, std::string& error) {
+bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool skipBusy, bool& presented, std::string& error) {
     GRuntime::RenderView view;
     view.Scene = scene;
     view.DrawGrid = false;
@@ -303,7 +303,7 @@ bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool& presented
     view.DrawUI = scene != nullptr;
     // Admission has no scene to display. A busy presentation queue must
     // never hold up transport acknowledgements or the next assembly slice.
-    view.WaitForSurface = scene != nullptr;
+    view.WaitForSurface = scene != nullptr && !skipBusy;
     view.EnableTexturePrefetch = true;
     if (auto* camera = scene ? scene->GetMainCamera() : nullptr; camera && camera->GetGameObject()->IsActiveInHierarchy() &&
         camera->GetPresentationViewMatrix(view.Camera.View)) {
@@ -328,7 +328,9 @@ bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool& presented
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     if (player.Hud) {
         if (stats.Width && stats.Height) player.Hud->Presented(std::chrono::steady_clock::now());
-        else player.Hud->Reset();
+        // A skipped opportunity extends the interval between real presents.
+        // Losing visibility resets the window in the main loop instead.
+        else if (!skipBusy) player.Hud->Reset();
     }
 #endif
     if (stats.Width && stats.Height) {
@@ -664,6 +666,7 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
             predictionRate = player.Multiplayer.ClientPredictionRate();
 #endif
             const auto update = simulation.Advance(std::chrono::duration<double>(now - previous).count(), predictionRate);
+            GAMESPROUT_CSV_FRAME_COUNT(Player, "player/fixed_steps", update.Steps);
             previous = now;
             player.Runtime->AdvanceFrame(update.Elapsed, update.Steps,
                 static_cast<float>(simulation.StepSeconds), update.Interpolation);
@@ -677,24 +680,36 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
             return false;
         }
 #endif
+        bool skipBusy = false;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+        skipBusy = plan.SkipBusySurface(player.Multiplayer.UsesReplication() &&
+            player.Multiplayer.Connected(), presentation);
+#endif
         if (render) {
             GAMESPROUT_FRAME_SCOPE(Player, "player/render");
             auto* activeScene = awaitingAdmission ? nullptr : FindActiveScene(player, startupSceneID);
             if (!awaitingAdmission) BindInputScene(player, activeScene);
-            if (!RenderFrame(player, activeScene, presented, error)) return false;
+            if (!RenderFrame(player, activeScene, skipBusy, presented, error)) return false;
         }
         const auto width = render ? player.Viewport->GetStatistics().Width : 0;
         const auto height = render ? player.Viewport->GetStatistics().Height : 0;
         GAMESPROUT_FRAME_COUNT(Player, "player/width", width);
         GAMESPROUT_FRAME_COUNT(Player, "player/height", height);
-        if (advance && !player.Runtime->EndFrame(error)) return false;
+        if (advance) {
+            GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/end_frame");
+            if (!player.Runtime->EndFrame(error)) return false;
+        }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
         if (options.Client.Enabled && !player.Multiplayer.UsesReplication() &&
             !player.Multiplayer.TickProject(*player.Runtime, error)) return false;
 #endif
         if (advance) ++frame;
         // A zero-sized swapchain did not wait for VSync. Keep pumping without spinning.
-        if (render && (!width || !height)) schedule.Begin(start, 60);
+        if (render && (!width || !height)) {
+            if (skipBusy) {
+                GAMESPROUT_CSV_FRAME_COUNT(Player, "player/surface_miss", 1);
+            } else schedule.Begin(start, 60);
+        }
         const auto remaining = schedule.Remaining(Clock::now());
         if (remaining.count() > 0) {
             GAMESPROUT_FRAME_SCOPE(Player, "player/wait");

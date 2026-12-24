@@ -8,6 +8,13 @@ struct FramePlan {
     bool Advance;
     bool Visible;
     int Fps; // 0 uses the swapchain clock only.
+
+    // A busy surface must not block a running multiplayer link. Only skip
+    // when the host already owns the next wake-up, including after a miss.
+    bool SkipBusySurface(bool replicated, GRuntime::PresentationMode mode) const {
+        return replicated && Visible && Advance && Fps > 0 &&
+            (mode == GRuntime::PresentationMode::Mailbox || mode == GRuntime::PresentationMode::Immediate);
+    }
 };
 
 class FramePolicy final : public GameSproutHost::Application {
