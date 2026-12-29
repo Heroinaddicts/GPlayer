@@ -1,14 +1,25 @@
 #pragma once
+#include "Replication/GameLogicSymbol.h"
 #include "RuntimeScriptApi.h"
 #include <iostream>
 
 namespace GPlayer {
-inline bool RegisterPackagedGameLogic(GRuntime::IGRuntime& runtime,
-    GRuntime::fGetScriptModule get, std::string& error) {
+// Both hosts resolve the script entry on the loaded project image. A library
+// dependency must not supply a missing project export.
+inline const GRuntime::ScriptModuleAPI* ReadPackagedGameLogic(void* library) {
+    if (!library) return nullptr;
+    const auto get = reinterpret_cast<GRuntime::fGetScriptModule>(
+        GameLogicSymbol(library, GRuntime::ScriptModuleEntryName));
     const auto* api = get ? get() : nullptr;
     if (!api || api->Version != GRuntime::ScriptModuleABIVersion ||
         api->Count > 65536 || (api->Count && !api->Types) ||
-        api->ModuleCount > 65536 || (api->ModuleCount && !api->Modules)) {
+        api->ModuleCount > 65536 || (api->ModuleCount && !api->Modules)) return nullptr;
+    return api;
+}
+
+inline bool RegisterPackagedGameLogic(GRuntime::IGRuntime& runtime, void* library, std::string& error) {
+    const auto* api = ReadPackagedGameLogic(library);
+    if (!api) {
         error = "Packaged GameLogic export or SDK ABI is invalid";
         return false;
     }

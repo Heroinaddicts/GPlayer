@@ -219,12 +219,17 @@ def main(server, player, logic, fixture):
         shutil.copy2(fixture, host / LOGIC)
         check_standalone_and_server(executable, host / server.name)
         with ExitStack() as stack:
-            for index, result in ((1, 0), (2, 1)):
+            for index, start_failed, end_failed in ((1, False, False), (2, True, False),
+                                                    (3, False, True), (4, True, True)):
                 game = Client(stack, executable, 1, index)
-                game.exited(result, connected=index == 1, error=None if index == 1 else b"INIT_FAILED")
+                game.exited(int(start_failed or end_failed), connected=not start_failed,
+                            error=b"INIT_FAILED" if start_failed else None)
                 assert game.lines.count(b"STOP_BEFORE_END") == 1 and b"INVALID_STOP" not in game.lines, game.lines
+                errors = [line for line in game.lines if b"Cannot stop gameplay" in line]
+                assert len(errors) == int(end_failed), game.lines
                 check_scripts(game.lines, b"Client")
-        print("PASS SDL close event and failed Start both call Stop exactly once before EndExecution")
+                assert game.lines.index(b"STOP_BEFORE_END") < game.lines.index(b"PROBE Client release"), game.lines
+        print("PASS SDL close and failed Start call Stop once, preserve EndExecution failures and release scripts")
         for folder in (host, client):
             shutil.copy2(logic, folder / LOGIC)
         exercise(host / server.name, executable)

@@ -142,7 +142,6 @@ public:
         Library = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #endif
         if (!Library) throw Failure{"load", "GAME_LOGIC_LOAD_FAILED"};
-        const auto get = reinterpret_cast<fGetScriptModule>(GPlayer::GameLogicSymbol(Library, ScriptModuleEntryName));
         const auto driver = GPlayer::ResolveMultiplayerDriver(Library);
         if (driver == GPlayer::MultiplayerDriver::VersionMismatch)
             throw Failure{"load", "REPLICATION_VERSION_MISMATCH"};
@@ -158,7 +157,7 @@ public:
             if (!Host || Host->Version != ServerHostABIVersion || !Host->Start || !Host->Tick || !Host->Stop)
                 throw Failure{"load", "SERVER_HOST_ABI"};
         }
-        if (!GPlayer::RegisterPackagedGameLogic(*Runtime, get, error))
+        if (!GPlayer::RegisterPackagedGameLogic(*Runtime, Library, error))
             throw Failure{"load", "GAME_LOGIC_ABI"};
 
         IScene* scene = nullptr;

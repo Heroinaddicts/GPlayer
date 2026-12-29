@@ -4,7 +4,7 @@
 #include <Windows.h>
 #else
 #include <dlfcn.h>
-#if defined(__linux__)
+#if defined(__linux__) && !defined(__ANDROID__) && !defined(GPLAYER_HARMONYOS)
 #include <link.h>
 #endif
 #endif
@@ -13,7 +13,7 @@ namespace GPlayer {
 inline auto GameLogicSymbol(void* library, const char* name) {
 #if defined(_WIN32)
     return GetProcAddress(static_cast<HMODULE>(library), name);
-#elif defined(__linux__)
+#elif defined(__linux__) && !defined(__ANDROID__) && !defined(GPLAYER_HARMONYOS)
     // Linux dlsym also searches dependencies. Only the project's own ELF
     // image may provide the script, host and replication entry points.
     void* symbol = ::dlsym(library, name);

@@ -246,7 +246,7 @@ GPlayer.exe --multiplayer --host=127.0.0.1 --port=18103 --transport=udp --instan
 
 - 调用方使用独立的标准输入、输出管道。省略 `--headless` 时普通客户端包会创建带编号的游戏窗口。自定义 Host 仅允许 `127.0.0.1`，端口为 1 到 65535，传输协议为小写 udp 或 tcp，编号为从 1 开始的正整数。客户端不接收调度器凭据。
 - Player 启动场景和执行会话后进入项目 Start，每帧结束调用 Tick。由项目核验目标实例并完成连接。首次收到 Connected 才写入并刷新一行 `GS_CLIENT_CONNECTED 2 inst-1`。父进程应持续读取输出，按整行核对编号与实例 ID。进程存在或创建了窗口都不足以说明已经连接。
-- 向标准输入写入 `stop\n` 或关闭管道即可停止。关闭游戏窗口也会退出。项目报告 Failed 时退出码为 1，标准错误包含故障代码。每次进入 Start 后都在 EndExecution 前调用一次 Stop，包括启动失败或状态为空的情况。项目在 Stop 中释放客户端连接。
+- 向标准输入写入 `stop\n` 或关闭管道即可停止。关闭游戏窗口也会退出。项目报告 Failed 时退出码为 1，标准错误包含故障代码。每次进入 Start 后都在 EndExecution 前调用一次 Stop，包括启动失败或状态为空的情况。项目在 Stop 中释放客户端连接。EndExecution 失败时，客户端输出 `Cannot stop gameplay`，继续释放 Runtime 和 GameLogic，退出码为 1。此前的启动错误也会保留。
 
 续用上节的 `$work` 与 `$sdk`。两个测试的 GameLogic 分开构建，`Player.Multiplayer` 使用自己的临时发布目录，服务器与两个客户端使用同一份[多人示例 DLL](../Multiplayer)。
 

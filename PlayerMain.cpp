@@ -16,6 +16,7 @@
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <exception>
 #include <iostream>
 #include <optional>
 #include <utility>
@@ -76,6 +77,7 @@ struct PlayerSession {
     void* GameLogic = nullptr;
     std::string RenderDiagnostic;
     bool Executing = false;
+    bool Closed = false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     std::optional<GPlayer::JoinResources> Resources;
     GPlayer::LocalMultiplayer Multiplayer;
@@ -90,14 +92,29 @@ struct PlayerSession {
     }
 #endif
 
-    ~PlayerSession() {
+    ~PlayerSession() { Shutdown(); }
+
+    bool Shutdown() noexcept {
+        if (std::exchange(Closed, true)) return true;
+        bool success = true;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
         Hud.reset();
         Multiplayer.Stop(Runtime);
 #endif
         if (Runtime && Executing) {
-            std::string error;
-            if (!Runtime->EndExecution(error)) std::cerr << "Cannot stop gameplay: " << error << '\n';
+            // Keep releasing the Runtime and its script library on failure,
+            // including when unwinding an earlier error from the game loop.
+            try {
+                std::string error;
+                success = Runtime->EndExecution(error);
+                if (!success) std::cerr << "Cannot stop gameplay: " << error << '\n';
+            } catch (const std::exception& failure) {
+                success = false;
+                std::cerr << "Cannot stop gameplay: " << failure.what() << '\n';
+            } catch (...) {
+                success = false;
+                std::cerr << "Cannot stop gameplay: unknown exception\n";
+            }
         }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
         Resources.reset();
@@ -119,6 +136,7 @@ struct PlayerSession {
         WindowInput.SetWindow(nullptr);
         if (Window) SDL_DestroyWindow(Window);
         SDL_Quit();
+        return success;
     }
 
     bool Begin(IScene& scene, bool input, std::string& error) {
@@ -129,14 +147,12 @@ struct PlayerSession {
         return true;
     }
 
-    bool OpenGameLogic(const std::filesystem::path& directory, GRuntime::fGetScriptModule& get, std::string& error) {
+    bool OpenGameLogic(const std::filesystem::path& directory, std::string& error) {
         if (!Package.HasGameLogic()) return true;
 #if defined(_WIN32)
         const auto path = directory / "GameLogic.dll";
         const auto library = ::LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         GameLogic = reinterpret_cast<void*>(library);
-        get = library ? reinterpret_cast<GRuntime::fGetScriptModule>(
-            ::GetProcAddress(library, GRuntime::ScriptModuleEntryName)) : nullptr;
         if (!library) { error = "Cannot load packaged GameLogic"; return false; }
 #else
 #if defined(SDL_PLATFORM_IOS)
@@ -157,8 +173,6 @@ struct PlayerSession {
             if (detail) error += std::string(": ") + detail;
             return false;
         }
-        get = reinterpret_cast<GRuntime::fGetScriptModule>(
-            ::dlsym(GameLogic, GRuntime::ScriptModuleEntryName));
 #endif
         return true;
     }
@@ -346,11 +360,7 @@ bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool skipBusy, 
     return true;
 }
 
-bool RunPlayer(int argc, char** argv, std::string& error) {
-    LaunchOptions options;
-    if (!ParseLaunchOptions(argc, argv, options, error)) return false;
-
-    PlayerSession player;
+bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string& error) {
     std::filesystem::path binary, directory;
 #if defined(SDL_PLATFORM_ANDROID) || defined(GPLAYER_HARMONYOS)
     if (!GPlayer::MobilePaths(binary, directory, error)) return false;
@@ -395,14 +405,13 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
     player.Runtime->SetResourceProvider(&player.Package);
     GRuntime::RuntimeProjectSettings settings;
     if (!player.Package.ReadProjectSettings(settings, error, options.Physics)) return false;
-    GRuntime::fGetScriptModule get = nullptr;
     bool awaitingAdmission = false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     const auto backend = settings.PhysicsBackend;
     // Resolve the driver before applying any settings. SetProjectSettings
     // probes physics, even if no simulation step follows.
     if (options.Client.Enabled) {
-        if (!player.OpenGameLogic(binary, get, error) ||
+        if (!player.OpenGameLogic(binary, error) ||
             !player.Multiplayer.Resolve(player.GameLogic, options.Client.Launch, error)) return false;
         awaitingAdmission = player.Multiplayer.UsesReplication();
     }
@@ -412,9 +421,9 @@ bool RunPlayer(int argc, char** argv, std::string& error) {
 #endif
     {
         if (!GPlayer::Package::ApplyProjectSettings(*player.Runtime, settings, error)) return false;
-        if (!player.GameLogic && !player.OpenGameLogic(binary, get, error)) return false;
+        if (!player.GameLogic && !player.OpenGameLogic(binary, error)) return false;
     }
-    if (player.GameLogic && !GPlayer::RegisterPackagedGameLogic(*player.Runtime, get, error)) return false;
+    if (player.GameLogic && !GPlayer::RegisterPackagedGameLogic(*player.Runtime, player.GameLogic, error)) return false;
 
     GRuntime::IScene* scene = nullptr;
     if (awaitingAdmission) {
@@ -747,7 +756,11 @@ int main(int argc, char** argv) {
         }
 #endif
         std::string error;
-        if (RunPlayer(argc, argv, error)) return 0;
+        LaunchOptions options;
+        if (ParseLaunchOptions(argc, argv, options, error)) {
+            PlayerSession player;
+            if (RunPlayer(player, options, error)) return player.Shutdown() ? 0 : 1;
+        }
         std::cerr << "GameSprout Player: " << error << '\n';
     } catch (const std::exception& failure) {
         std::cerr << "GameSprout Player: " << failure.what() << '\n';

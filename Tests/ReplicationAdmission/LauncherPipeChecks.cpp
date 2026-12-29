@@ -1,9 +1,8 @@
 #include "../../Client/LocalMultiplayer.h"
-#include "../../Replication/GameLogicSymbol.h"
+#include "../../PackagedGameLogic.h"
 #if defined(__APPLE__)
 #include "../../Platforms/macOS/GameLogic.h"
 #endif
-#include "RuntimeScriptApi.h"
 #include <iostream>
 #include <unistd.h>
 
@@ -45,12 +44,24 @@ int main(int argc, char** argv) {
         void* wrapper = OpenLogic(argv[1]);
         void* dependency = OpenLogic(argv[2]);
         if (!wrapper || !dependency) return 1;
+        // A plain Linux dlsym on the wrapper would find a valid script table
+        // in the dependency. Exercise the same lookup as both real hosts.
+        const bool own = ReadPackagedGameLogic(dependency) &&
+                         ResolveMultiplayerDriver(dependency) == MultiplayerDriver::Framework;
+#if defined(__linux__)
         const auto script = GRuntime::ScriptModuleEntryName;
-        const bool own = GameLogicSymbol(dependency, script) && ResolveMultiplayerDriver(dependency) == MultiplayerDriver::Framework;
-        const bool inheritedScript = GameLogicSymbol(wrapper, script) != nullptr;
+        const bool visible = ::dlsym(wrapper, script) == ::dlsym(dependency, script);
+#endif
+        const bool inheritedScript = ReadPackagedGameLogic(wrapper) != nullptr;
         const bool inheritedDriver = ResolveMultiplayerDriver(wrapper) != MultiplayerDriver::Project;
         dlclose(dependency);
         dlclose(wrapper);
+#if defined(__linux__)
+        if (!visible) {
+            std::cerr << "Fixture did not expose the dependency's script entry via dlsym\n";
+            return 1;
+        }
+#endif
         if (!own || inheritedScript || inheritedDriver) {
             std::cerr << "Direct exports found: " << own << ", inherited script: " << inheritedScript
                       << ", inherited replication: " << inheritedDriver << '\n';

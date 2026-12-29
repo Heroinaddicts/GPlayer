@@ -1,4 +1,5 @@
 #include <GameSproutFramework/ReplicationApi.h>
+#include "RuntimeScriptApi.h"
 #if defined(_WIN32)
 #define MARKER_EXPORT __declspec(dllexport)
 #else
@@ -13,6 +14,7 @@ extern "C" MARKER_EXPORT unsigned GetGameSproutFrameworkReplicationVersion() noe
 #endif
 }
 
-extern "C" MARKER_EXPORT const void* GetGameSproutGameLogic() noexcept {
-    return nullptr;
+extern "C" MARKER_EXPORT const GRuntime::ScriptModuleAPI* GetGameSproutGameLogic() noexcept {
+    static constexpr GRuntime::ScriptModuleAPI empty{};
+    return &empty;
 }
