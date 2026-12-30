@@ -6,6 +6,7 @@
 #include "PlatformInput/SdlInputDevices.h"
 #include "GRuntimeExport.h"
 #include "RuntimeRenderApi.h"
+#include <RuntimeSubmissionTiming.h>
 #include "PackagedGameLogic.h"
 #include <SDL3/SDL_platform_defines.h>
 #if !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_ANDROID) && !defined(GPLAYER_HARMONYOS)
@@ -309,7 +310,32 @@ void BindInputScene(PlayerSession& player, IScene* scene) {
     if (player.InputViewportSceneID != (scene ? scene->GetInstanceID() : 0)) PublishInputViewport(player, scene);
 }
 
-bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool skipBusy, bool& presented, std::string& error) {
+std::optional<GPlayer::FrameSchedule::Time> PrepareRenderTiming(GPlayer::FrameSmoother& smoothing,
+    GPlayer::FrameSchedule::Time start, const GPlayer::FrameSchedule& schedule,
+    bool supportsSubmissionTiming, bool focused) {
+    using namespace std::chrono;
+    const auto now = steady_clock::now();
+    const auto decision = smoothing.BeforeRender(start, now, schedule, supportsSubmissionTiming, focused);
+    if (decision.MissedWake.count() > 0) {
+        GAMESPROUT_CSV_FRAME_COUNT(Player, "player/smoothing_missed_wake_ns", decision.MissedWake.count());
+    }
+    if (decision.EarliestSubmit) {
+        GAMESPROUT_CSV_FRAME_COUNT(Player, "player/scheduled_submit", 1);
+        return decision.EarliestSubmit;
+    }
+    if (decision.Wait.count() <= 0) return {};
+    const auto request = decision.RequestAfter(duration_cast<nanoseconds>(steady_clock::now() - now));
+    if (request.count() <= 0) return {};
+    {
+        GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/smoothing_wait");
+        SDL_DelayNS(static_cast<Uint64>(request.count()));
+    }
+    GAMESPROUT_CSV_FRAME_COUNT(Player, "player/smoothing_request_ns", request.count());
+    return {};
+}
+
+bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool skipBusy, bool& presented, std::string& error,
+    GRuntime::IRuntimeSubmissionTiming* timing, std::optional<GPlayer::FrameSchedule::Time> earliestSubmit) {
     GRuntime::RenderView view;
     view.Scene = scene;
     view.DrawGrid = false;
@@ -329,7 +355,10 @@ bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool skipBusy, 
     if (player.Hud)
         view.UIScreenDebugDraw = player.Hud->Draw(player.HudMetrics(), player.Multiplayer.RoundTripMilliseconds());
 #endif
-    if (!player.Viewport->Render(view)) {
+    // Never retry a failed scheduled render as a second draw.
+    const bool success = timing && earliestSubmit ? timing->RenderScheduled(view, *earliestSubmit)
+                                                 : player.Viewport->Render(view);
+    if (!success) {
         error = player.Viewport->GetLastError();
         return false;
     }
@@ -405,6 +434,9 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
     player.Runtime->SetResourceProvider(&player.Package);
     GRuntime::RuntimeProjectSettings settings;
     if (!player.Package.ReadProjectSettings(settings, error, options.Physics)) return false;
+    // Replication applies the settings only after admission preparation.
+    // Use the validated package value before transferring their ownership.
+    const auto simulationHz = settings.SimulationHz;
     bool awaitingAdmission = false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     const auto backend = settings.PhysicsBackend;
@@ -474,7 +506,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
     }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     if (options.Client.Enabled && !player.Multiplayer.Prepare(*player.Runtime, *scene,
-        player.Package.FirstSceneReference(), options.Client.Launch, backend, options.Client.Login,
+        player.Package.FirstSceneReference(), options.Client.Launch, backend, simulationHz, options.Client.Login,
         player.Resources ? &*player.Resources : nullptr, error)) return false;
 #endif
     bool inputEnabled = !headless && !awaitingAdmission;
@@ -494,12 +526,14 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         std::cout << "Opened startup scene: " << startupSceneName << (headless ? " (headless)" : "") << std::endl;
 
     using Clock = std::chrono::steady_clock;
-    GPlayer::FixedStepAccumulator simulation;
+    GPlayer::FixedStepAccumulator simulation(simulationHz);
     bool presented = false;
     bool backgrounded = false;
     bool windowVisible = player.Window != nullptr;
-    GPlayer::FrameSchedule schedule;
+    GPlayer::FrameSchedule schedule(simulationHz);
+    GPlayer::FrameSmoother history;
     auto* control = dynamic_cast<GRuntime::IPresentationControl*>(player.Viewport);
+    auto* const submissionTiming = dynamic_cast<GRuntime::IRuntimeSubmissionTiming*>(player.Viewport);
     auto presentation = GRuntime::PresentationMode::Unavailable;
     int requestedVSync = -1;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
@@ -521,6 +555,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
     while (!Interrupted && (!options.Frames || frame < options.Frames)) {
         GAMESPROUT_FRAME_SCOPE(Player, "player/frame");
         const auto start = Clock::now();
+        auto* smoothing = player.Pacing.BeginSmoothingFrame(history);
         if (player.Window) BindInputScene(player, FindActiveScene(player, startupSceneID));
         SDL_Event event;
         bool close = false;
@@ -557,7 +592,14 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             }
             if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) backgrounded = false;
             if (player.Window) {
-                if (IsViewportChange(event, player.Window)) RefreshInputViewport(player, FindActiveScene(player, startupSceneID));
+                // Lost and regained focus can both arrive in this event batch.
+                if (smoothing && event.type == SDL_EVENT_WINDOW_FOCUS_LOST &&
+                    event.window.windowID == SDL_GetWindowID(player.Window))
+                    smoothing->InvalidateSubmission();
+                if (IsViewportChange(event, player.Window)) {
+                    if (smoothing) smoothing->Reset();
+                    RefreshInputViewport(player, FindActiveScene(player, startupSceneID));
+                }
                 // Device discovery continues while gameplay input is disabled.
                 if (!player.InputDevices.HandleEvent(*player.Runtime, event) && inputEnabled)
                     player.WindowInput.HandleEvent(*player.Runtime, event);
@@ -584,12 +626,12 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         const bool focused = visible && (inputEnabled ? player.WindowInput.WindowFocused(*player.Runtime) :
             (SDL_GetWindowFlags(player.Window) & SDL_WINDOW_INPUT_FOCUS) != 0);
         auto plan = player.Window ? player.Pacing.Decide(focused, hidden, backgrounded, player.RefreshHz) :
-            GPlayer::FramePlan{!backgrounded, false, 60};
+            GPlayer::FramePlan{!backgrounded, false, GPlayer::PumpHz};
         // A visible join overlay can still accept clicks if background gameplay
         // is paused. Nonblocking presentation needs its own frame cap.
         if (awaitingAdmission && visible) {
             plan.Visible = true;
-            if (!plan.Fps) plan.Fps = 60;
+            if (!plan.Fps) plan.Fps = GPlayer::PumpHz;
         }
 #if defined(_WIN32) && defined(GPLAYER_LOCAL_MULTIPLAYER)
         setWindowPerformance(player.Pacing.RequestWindowPerformance(options.Client.Enabled, plan));
@@ -625,6 +667,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             if (player.Multiplayer.CheckingReplacement()) {
                 // No more gameplay on the retired session. Continue servicing
                 // window and launcher input while the owner polls the status.
+                if (smoothing) smoothing->Reset();
                 SDL_Delay(1);
                 continue;
             }
@@ -663,6 +706,10 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         // Pump the link and present the HUD during admission. Do not simulate
         // or expose partial trees, or replay the time spent waiting at join.
         const bool advance = plan.Advance && !awaitingAdmission;
+        double predictionRate = 1.0;
+        // Keep the real update sample for the tail. Paused, reversed and
+        // clamped intervals have no usable phase for the next wake-up.
+        float phaseInterpolation = -1.f;
         if (!advance) {
             simulation.Reset();
             previous = Clock::now();
@@ -670,12 +717,12 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             GAMESPROUT_FRAME_SCOPE(Player, "player/update");
             if (inputEnabled) player.InputDevices.BeginFrame(*player.Runtime);
             const auto now = Clock::now();
-            double predictionRate = 1.0;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
             predictionRate = player.Multiplayer.ClientPredictionRate();
 #endif
             const auto update = simulation.Advance(std::chrono::duration<double>(now - previous).count(), predictionRate);
             GAMESPROUT_CSV_FRAME_COUNT(Player, "player/fixed_steps", update.Steps);
+            if (smoothing && now >= previous && update.Elapsed < .1f) phaseInterpolation = update.Interpolation;
             previous = now;
             player.Runtime->AdvanceFrame(update.Elapsed, update.Steps,
                 static_cast<float>(simulation.StepSeconds), update.Interpolation);
@@ -694,11 +741,25 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         skipBusy = plan.SkipBusySurface(player.Multiplayer.UsesReplication() &&
             player.Multiplayer.Connected(), presentation);
 #endif
+        Clock::time_point drawStart;
+        std::optional<Clock::time_point> earliestSubmit;
+        if (smoothing) {
+            bool admitted = !awaitingAdmission;
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
+            // Custom hosts can already be simulating during admission.
+            admitted = admitted && !player.Multiplayer.AdmissionPending();
+#endif
+            const auto mode = render && control ? control->GetPresentationMode() : GRuntime::PresentationMode::Unavailable;
+            if (smoothing->Configure(plan, render, admitted, vsync != 0, mode)) {
+                earliestSubmit = PrepareRenderTiming(*smoothing, start, schedule, submissionTiming != nullptr, focused);
+                drawStart = Clock::now();
+            } else smoothing = nullptr;
+        }
         if (render) {
             GAMESPROUT_FRAME_SCOPE(Player, "player/render");
             auto* activeScene = awaitingAdmission ? nullptr : FindActiveScene(player, startupSceneID);
             if (!awaitingAdmission) BindInputScene(player, activeScene);
-            if (!RenderFrame(player, activeScene, skipBusy, presented, error)) return false;
+            if (!RenderFrame(player, activeScene, skipBusy, presented, error, submissionTiming, earliestSubmit)) return false;
         }
         const auto width = render ? player.Viewport->GetStatistics().Width : 0;
         const auto height = render ? player.Viewport->GetStatistics().Height : 0;
@@ -717,7 +778,18 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         if (render && (!width || !height)) {
             if (skipBusy) {
                 GAMESPROUT_CSV_FRAME_COUNT(Player, "player/surface_miss", 1);
-            } else schedule.Begin(start, 60);
+            } else schedule.Begin(start, GPlayer::PumpHz);
+        }
+        if (smoothing) {
+            const auto end = Clock::now();
+            const auto overrun = smoothing->Finish(drawStart, end, width, height);
+            if (overrun.count() > 0) {
+                GAMESPROUT_CSV_FRAME_COUNT(Player, "player/smoothing_overrun_ns", overrun.count());
+            }
+            const auto shift = smoothing->AdvanceWake(schedule, previous, phaseInterpolation, predictionRate, end);
+            if (shift.count() > 0) {
+                GAMESPROUT_CSV_FRAME_COUNT(Player, "player/smoothing_advance_ns", shift.count());
+            }
         }
         const auto remaining = schedule.Remaining(Clock::now());
         if (remaining.count() > 0) {

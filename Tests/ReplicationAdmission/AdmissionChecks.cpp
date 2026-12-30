@@ -69,10 +69,11 @@ constexpr int SignalDeliveries = 2 * Signals;
 using DialStream = GameSproutFramework::CommandStream<Dial, SwitchState>;
 using StateSnapshot = GameSproutFramework::CommandSnapshot<SwitchState>;
 
-static_assert(sizeof(ReplicationWireTag) == 10 && std::string_view(ReplicationWireTag) == "GS.REPL.6");
-static_assert(Admission::Start == "GS.REPL.6 START " && Admission::Complete == "GS.REPL.6 COMPLETE ");
-static_assert(Admission::ClientSceneReady == "GS.REPL.6 CLIENT_SCENE_READY " && Admission::Ready == "GS.REPL.6 READY ");
-static_assert(Admission::Mismatch == "GS.REPL.6 PHYSICS_BACKEND_MISMATCH");
+static_assert(sizeof(ReplicationWireTag) == 10 && std::string_view(ReplicationWireTag) == "GS.REPL.7");
+static_assert(Admission::Start == "GS.REPL.7 START " && Admission::Complete == "GS.REPL.7 COMPLETE ");
+static_assert(Admission::ClientSceneReady == "GS.REPL.7 CLIENT_SCENE_READY " && Admission::Ready == "GS.REPL.7 READY ");
+static_assert(Admission::Mismatch == "GS.REPL.7 PHYSICS_BACKEND_MISMATCH");
+static_assert(Admission::RateMismatch == "GS.REPL.7 SIMULATION_HZ_MISMATCH");
 
 SwitchState Turn(const SwitchState& previous, const GameSproutFramework::CommandStep<Dial>& step) {
     auto result = previous;
@@ -373,7 +374,7 @@ struct Endpoint {
 };
 
 void Advance(IGRuntime& runtime, unsigned steps = 1, LocalReplicationClient* client = nullptr) {
-    constexpr float dt = 1.f / 60.f;
+    const float dt = 1.f / runtime.GetProjectSettings().SimulationHz;
     runtime.AdvanceFrame(steps ? dt * steps : dt * .5f, steps, dt, 0);
     runtime.CompleteInputFrame();
     std::string error;
@@ -663,14 +664,15 @@ void CheckJoinProgress(const char* sdk) {
         const ClientHostLaunch parallel{launch.ListenHost, launch.Port, "udp", launch.InstanceID, 3};
         Check(server.Start(*authority, *scene, asset, launch, {}).State == ServerHostState::Starting, "Server start failed");
         Check(upstream.Link.Connect(launch.Port) && silent.Connect(launch.Port), "Cannot connect relays");
-        Check(client.Start(*display, *view, asset, join, authority->GetProjectSettings().PhysicsBackend,
+        const auto& settings = authority->GetProjectSettings();
+        Check(client.Start(*display, *view, asset, join, settings.PhysicsBackend, settings.SimulationHz,
                            {1, 1001}, &resources, error), error);
         Check(authority->BeginExecution(error), error);
         ServerHostStatus players;
         ClientHostStatus connection;
         Check(server.Send(ServerHostPhase::Starting, players, error), error);
         const auto hello = Admission::Hello(Admission::HelloPrefix(launch.InstanceID, asset.Guid, asset.LocalID),
-                                           authority->GetProjectSettings().PhysicsBackend, {2, 1002});
+                                            settings.PhysicsBackend, settings.SimulationHz, {2, 1002});
         const auto start = Clock::now();
         unsigned sent = 0, stalledFrames = 0;
         std::optional<Clock::time_point> loading;
@@ -709,8 +711,8 @@ void CheckJoinProgress(const char* sdk) {
                 if (!loading) {
                     loading = Clock::now();
                     heldProgress = client.JoinProgress();
-                    Check(fast.Start(*other, *otherView, asset, parallel,
-                                     authority->GetProjectSettings().PhysicsBackend, {3, 1003}, &fastResources, error), error);
+                    Check(fast.Start(*other, *otherView, asset, parallel, settings.PhysicsBackend,
+                                     settings.SimulationHz, {3, 1003}, &fastResources, error), error);
                 }
                 if (fastExecuting && fastStatus.State == ClientHostState::Connected &&
                     hero->GetName() == "Start") {
@@ -794,7 +796,8 @@ void CheckInterruptedJoin(const char* sdk) {
         bool executing = false;
         {
             LocalReplicationClient client;
-            Check(client.Start(*display, *view, asset, join, authority->GetProjectSettings().PhysicsBackend,
+            const auto& settings = authority->GetProjectSettings();
+            Check(client.Start(*display, *view, asset, join, settings.PhysicsBackend, settings.SimulationHz,
                                {1, 1001 + static_cast<unsigned>(test)}, &resources, error), error);
             auto tick = [&] {
                 Check(PumpServer(server, players, error), error);
@@ -899,6 +902,7 @@ void Run(const char* sdk, bool malformedInput) {
     scene->SetSimulationEnabled(true);
     Resources resources;
     const auto backend = authority->GetProjectSettings().PhysicsBackend;
+    const auto simulationHz = authority->GetProjectSettings().SimulationHz;
     auto* hero = scene->CreateGameObject("Hero");
     Check(scene->BindObjectIdentity(hero, 11, error), error);
     constexpr auto controllerType = "f1f170f1f170f1f170f1f170f1f170f2";
@@ -928,7 +932,7 @@ void Run(const char* sdk, bool malformedInput) {
         LocalReplicationServer oldServer;
         LocalReplicationClient oldClient;
         Check(oldServer.Start(*authority, *scene, asset, oldLaunch, {}).State == ServerHostState::Failed &&
-              !oldClient.Start(*display, *view, asset, oldJoin, backend, {1, 1001}, &resources, error), "Framework accepted a TCP endpoint");
+              !oldClient.Start(*display, *view, asset, oldJoin, backend, simulationHz, {1, 1001}, &resources, error), "Framework accepted a TCP endpoint");
         constexpr auto invalid = "192.0.2.999";
         LocalReplicationServer rejectedServer;
         LocalReplicationClient rejectedClient;
@@ -936,7 +940,7 @@ void Run(const char* sdk, bool malformedInput) {
               "Bad direct address fell back to a local listener");
         auto invalidJoin = join;
         invalidJoin.Host = invalid;
-        Check(!rejectedClient.Start(*display, *view, asset, invalidJoin, backend, {1, 1001}, &resources, error) && !error.empty(),
+        Check(!rejectedClient.Start(*display, *view, asset, invalidJoin, backend, simulationHz, {1, 1001}, &resources, error) && !error.empty(),
               "Bad direct address fell back to a local connection");
         error.clear();
     }
@@ -947,7 +951,7 @@ void Run(const char* sdk, bool malformedInput) {
         if (malformedInput) client.EnableLatencyMeasurement(true);
         Check(server.Start(*authority, *scene, asset, launch, direct).State == ServerHostState::Starting, "Server start failed");
         Check(upstream.Link.Connect(launch.Port), upstream.Link.LastError());
-        Check(client.Start(*display, *view, asset, join, backend, {1, 1001}, &resources, error), error);
+        Check(client.Start(*display, *view, asset, join, backend, simulationHz, {1, 1001}, &resources, error), error);
         Check(authority->BeginExecution(error), error);
         bool executing = false;
         Check(view->GetChildCount() == 0, "Client populated the scene before the first batch");
@@ -985,8 +989,8 @@ void Run(const char* sdk, bool malformedInput) {
             // Replay the real client's hello on a separate link, changing only
             // its wire version. It must not consume the current login attempt.
             const std::string current(hello.begin(), hello.end());
-            Check(current.starts_with("GS.REPL.6 "), "Unexpected client handshake");
-            const auto old = "GS.REPL.5" + current.substr(current.find(' '));
+            Check(current.starts_with("GS.REPL.7 "), "Unexpected client handshake");
+            const auto old = "GS.REPL.6" + current.substr(current.find(' '));
             ReliableUdpLink previous;
             Check(previous.Connect(launch.Port), previous.LastError());
             bool sent = false, closed = false;
@@ -1003,7 +1007,27 @@ void Run(const char* sdk, bool malformedInput) {
                     } else closed = true;
                 }
             }
-            Check(sent && closed && !players.Players, "Server did not reject GS.REPL.5 before admission");
+            Check(sent && closed && !players.Players, "Server did not reject GS.REPL.6 before admission");
+            // A mismatched copy must leave the real, identical login attempt
+            // unused and must not install resources or begin scene reception.
+            auto mismatchJoin = join;
+            mismatchJoin.Port = launch.Port;
+            Resources unused;
+            LocalReplicationClient mismatch;
+            std::string reason;
+            Check(mismatch.Start(*display, *view, asset, mismatchJoin, backend, simulationHz == 30 ? 60 : 30,
+                                 {1, 1001}, &unused, reason), reason);
+            ClientHostStatus status;
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            bool rejected = false;
+            while (!rejected && std::chrono::steady_clock::now() < limit) {
+                tick();
+                rejected = !mismatch.Receive(status, reason);
+                if (!rejected) Check(mismatch.Send(reason), reason);
+            }
+            Check(rejected && reason.find("SIMULATION_HZ_MISMATCH") != reason.npos &&
+                !mismatch.JoinProgress() && !unused.Loads && !players.Players && !display->IsExecuting(),
+                "A mismatched simulation rate reached admission or lacked a diagnostic");
         }
         upstream.Send(hello);
         downstream.Send(receive(upstream)); // Assigned seat

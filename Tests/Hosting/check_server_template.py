@@ -24,6 +24,10 @@ def fixtures(root):
     (root / "GRuntime/CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.24)
 project(TemplateRuntime LANGUAGES CXX)
+if(NOT GAMESPROUT_SDK_DIRECTORY STREQUAL "${CMAKE_CURRENT_BINARY_DIR}/sdk" OR
+   NOT GRUNTIME_OUTPUT_DIRECTORY STREQUAL GAMESPROUT_SDK_DIRECTORY)
+    message(FATAL_ERROR "Template Runtime must use the private target SDK")
+endif()
 add_library(GRuntime SHARED runtime.cpp)
 target_compile_definitions(GRuntime PRIVATE
     PHYSICS_SELECTION="physics=${GPHYSICS_ENABLE_JOLT}/${GPHYSICS_ENABLE_PHYSX}")
@@ -32,6 +36,11 @@ set_target_properties(GRuntime PROPERTIES LIBRARY_OUTPUT_DIRECTORY "${GRUNTIME_O
     (root / "GPlayer/CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.24)
 project(TemplateServer LANGUAGES CXX)
+get_filename_component(expected_sdk "${CMAKE_CURRENT_BINARY_DIR}/../Runtime/sdk" ABSOLUTE)
+if(NOT GAMESPROUT_SDK_DIRECTORY STREQUAL expected_sdk OR
+   NOT GRUNTIME_BINARY_DIRECTORY STREQUAL expected_sdk)
+    message(FATAL_ERROR "Template server must consume the same private target SDK")
+endif()
 add_executable(GameSproutServer main.cpp)
 include("${CMAKE_CURRENT_SOURCE_DIR}/emit.cmake")
 if(EMIT_SERVER_WIRE)
@@ -60,7 +69,7 @@ def check(root):
     wire_header = wire_api.read_text()
     wire_literal = re.search(r'#define\s+GPLAYER_REPLICATION_WIRE_TAG\s+"GS\.REPL\.(\d+)"', wire_header)
     wire = f"GS.REPL.{wire_literal[1]}\0".encode("ascii")
-    assert wire == b"GS.REPL.6\0"
+    assert wire == b"GS.REPL.7\0"
     names = {"GameSproutServer", "libGRuntime.so"}
 
     def contents():
@@ -106,8 +115,8 @@ def check(root):
         run(label, declaration + "\n" + fake(payload, kind, ".gswire"), message, emit_wire=False)
     run("replace old unmarked pair", declaration)
     assert marker in contents()["GameSproutServer"] and wire in contents()["GameSproutServer"]
-    run("previous GS.REPL.5 wire cannot replace the current pair",
-        declaration + "\n" + fake(b"GS.REPL.5\0", section=".gswire"), "Incorrect .gswire", emit_wire=False)
+    run("previous GS.REPL.6 wire cannot replace the current pair",
+        declaration + "\n" + fake(b"GS.REPL.6\0", section=".gswire"), "Incorrect .gswire", emit_wire=False)
     jolt, physx = root / "Jolt source", root / "PhysX source"
     for path in (jolt / "Build/CMakeLists.txt", physx / "physx/include/foundation/PxPhysicsVersion.h"):
         path.parent.mkdir(parents=True)

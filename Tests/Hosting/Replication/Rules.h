@@ -21,8 +21,12 @@ class Rules final : public GameSproutFramework::ServerScript<Vitals> {
             throw std::runtime_error("Cannot delete authored child during startup");
     }
 
-    void FixedUpdate(GRuntime::IGRuntime*, float) override {
+    void FixedUpdate(GRuntime::IGRuntime* runtime, float step) override {
         if (_report) {
+            if (!_completed) {
+                const auto hz = runtime->GetProjectSettings().SimulationHz;
+                std::printf("SERVER_FIXED_HZ %u\n", step == 1.f / hz ? unsigned(hz) : 0u);
+            }
             const auto committed = ReadState();
             std::printf("RULE %d %.0f %d %d\n", _completed, double(committed.Health),
                         committed.Gold, committed.PrivateCount);

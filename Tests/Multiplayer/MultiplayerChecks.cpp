@@ -44,7 +44,8 @@ struct World {
     }
     void Frame() {
         std::string error;
-        Runtime->AdvanceFrame(1.f/60, 1, 1.f/60);
+        const float dt = 1.f / Runtime->GetProjectSettings().SimulationHz;
+        Runtime->AdvanceFrame(dt, 1, dt);
         Runtime->CompleteInputFrame();
         Check(Runtime->EndFrame(error), error);
     }

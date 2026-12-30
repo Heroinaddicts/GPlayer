@@ -128,8 +128,9 @@ public:
             // Keep the failure report stable. Do not echo project values or
             // parser text into the hosted process log.
             std::cerr << "Game/ProjectSettings.json: "
-                      << (error.find("PhysicsBackend") != std::string::npos
-                          ? "expected PhysicsBackend Jolt or PhysX" : "cannot load project settings") << '\n';
+                      << (error.find("PhysicsBackend") != std::string::npos ? "expected PhysicsBackend Jolt or PhysX" :
+                          error.find("SimulationHz") != std::string::npos ? "expected SimulationHz integer 15..120" :
+                          "cannot load project settings") << '\n';
             throw Failure{"load", "INVALID_PROJECT_SETTINGS"};
         }
 
@@ -186,8 +187,9 @@ public:
     // project callbacks. A completed fixed step gates the first ready report.
     bool Simulate(HostingControl& control) {
         using Clock = std::chrono::steady_clock;
-        constexpr float step = 1.0f / 60.0f;
-        const auto interval = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 60.0));
+        const auto simulationHz = Runtime->GetProjectSettings().SimulationHz;
+        const auto step = static_cast<float>(1.0 / simulationHz);
+        const auto interval = std::chrono::duration_cast<Clock::duration>(std::chrono::seconds{1}) / simulationHz;
 #if defined(_WIN32)
         GPlayer::ServerStepTimer timer;
 #endif

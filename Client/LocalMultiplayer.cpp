@@ -129,11 +129,12 @@ bool LocalMultiplayer::Resolve(void* library, const GameSproutHost::ClientHostLa
 
 bool LocalMultiplayer::Prepare(GRuntime::IGRuntime& runtime, GRuntime::IScene& scene,
     const GRuntime::ResourceReference& asset, const GameSproutHost::ClientHostLaunch& launch,
-    GRuntime::PhysicsBackend backend, Admission::Login login, IJoinResources* resources, std::string& error) {
+    GRuntime::PhysicsBackend backend, std::uint32_t simulationHz, Admission::Login login,
+    IJoinResources* resources, std::string& error) {
     if (!_Replication) return true;
     _ReplacementLine = "GS_CLIENT_REPLACED " + std::to_string(launch.ClientIndex) + " " +
                        std::string(launch.InstanceID) + " " + Admission::Format(login);
-    return _Replication->Start(runtime, scene, asset, launch, backend, login, resources, error);
+    return _Replication->Start(runtime, scene, asset, launch, backend, simulationHz, login, resources, error);
 }
 
 std::uint64_t LocalMultiplayer::JoinProgress() const noexcept {

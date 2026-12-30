@@ -237,7 +237,8 @@ struct Game {
         Check(Runtime->BeginExecution(Error), Error);
     }
     void Step() {
-        Runtime->AdvanceFrame(1.f / 60, 1, 1.f / 60, 0);
+        const float dt = 1.f / Runtime->GetProjectSettings().SimulationHz;
+        Runtime->AdvanceFrame(dt, 1, dt, 0);
         Runtime->CompleteInputFrame();
         Check(Runtime->EndFrame(Error), Error);
     }
@@ -305,7 +306,8 @@ struct Display : Game {
         const auto& destination = server.Launch;
         const ClientHostLaunch launch{destination.ListenHost, relay ? relay : destination.Port,
                                       "udp", destination.InstanceID, 999};
-        Check(Client.Start(*Runtime, *Scene, Asset, launch, server.Runtime->GetProjectSettings().PhysicsBackend,
+        const auto& settings = Runtime->GetProjectSettings();
+        Check(Client.Start(*Runtime, *Scene, Asset, launch, settings.PhysicsBackend, settings.SimulationHz,
                            login, &Loader, Error), Error);
     }
     Inbox* Box() {
@@ -547,7 +549,8 @@ struct Socket final : Foundation::IReliableUdper, Game {
            Admission::Login login) : Game(sdk, ScriptExecutionDomain::Client), Login(login) {
         const auto& dest = server.Launch;
         Hello = Admission::Hello(Admission::HelloPrefix(dest.InstanceID, Asset.Guid, Asset.LocalID),
-                                 server.Runtime->GetProjectSettings().PhysicsBackend, Login);
+                                 server.Runtime->GetProjectSettings().PhysicsBackend,
+                                 server.Runtime->GetProjectSettings().SimulationHz, Login);
         Check(owner.Api()->LaunchReliableUdper(this, "127.0.0.1", dest.Port), "Cannot start client endpoint");
     }
     void Write(std::span<const std::uint8_t> frame) {

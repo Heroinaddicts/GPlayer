@@ -17,6 +17,10 @@ static_assert(ServerHostAPI{}.Version == ServerHostABIVersion);
 static_assert(ServerHostStatus{}.State == ServerHostState::Failed);
 
 static_assert(ClientHostABIVersion == 2);
+static_assert(Application::ServiceName == "GameSproutHost.Application.1");
+static_assert(!std::is_base_of_v<Application, IFramePacingControl> &&
+    !std::is_base_of_v<IFramePacingControl, Application>);
+static_assert(std::has_virtual_destructor_v<IFramePacingControl>);
 static_assert(std::string_view(ClientHostEntryName) == "GetGameSproutClientHost");
 static_assert(std::is_trivially_copyable_v<ClientHostLaunch>);
 static_assert(std::is_trivially_copyable_v<ClientHostStatus>);

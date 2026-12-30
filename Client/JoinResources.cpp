@@ -131,8 +131,8 @@ bool JoinResources::Poll(bool& done, std::string& error) {
         error = "No active local resource load";
         return false;
     }
-    if (state.Tasks.Api()) state.Tasks.Update();
     auto& job = *state.Job;
+    if (!job.Finished) state.Tasks.Update();
     if (!job.Finished) return true;
     if (!job.Succeeded) {
         error = job.Error;

@@ -9,6 +9,7 @@
 
 namespace GPlayer::Admission {
 inline constexpr std::string_view Mismatch = GPLAYER_REPLICATION_WIRE_TAG " PHYSICS_BACKEND_MISMATCH";
+inline constexpr std::string_view RateMismatch = GPLAYER_REPLICATION_WIRE_TAG " SIMULATION_HZ_MISMATCH";
 inline constexpr std::string_view Assigned = GPLAYER_REPLICATION_WIRE_TAG " ASSIGNED ";
 inline constexpr std::string_view Replaced = GPLAYER_REPLICATION_WIRE_TAG " REPLACED ";
 inline constexpr std::string_view Rejected = GPLAYER_REPLICATION_WIRE_TAG " LOGIN_REJECTED";
@@ -50,31 +51,38 @@ inline std::optional<Login> ReadLogin(std::string_view text) {
     return value;
 }
 
-inline std::string Hello(std::string prefix, GRuntime::PhysicsBackend backend, Login login) {
-    if (!login) return {};
+inline bool ValidSimulationHz(std::uint64_t hz) { return hz >= 15 && hz <= 120; }
+
+inline std::string Hello(std::string prefix, GRuntime::PhysicsBackend backend, std::uint32_t simulationHz, Login login) {
+    if (!login || !ValidSimulationHz(simulationHz)) return {};
     switch (backend) {
     case GRuntime::PhysicsBackend::Jolt: prefix += "Jolt "; break;
     case GRuntime::PhysicsBackend::PhysX: prefix += "PhysX "; break;
     default: return {};
     }
-    return prefix + Format(login);
+    return prefix + std::to_string(simulationHz) + " " + Format(login);
 }
 
 struct Request {
     GRuntime::PhysicsBackend Backend;
+    std::uint32_t SimulationHz;
     Login Identity;
 };
 
 inline std::optional<Request> ParseHello(std::string_view prefix, std::string_view hello) {
     if (!hello.starts_with(prefix)) return {};
     hello.remove_prefix(prefix.size());
-    if (hello.size() > 47) return {};
+    if (hello.size() > 51) return {}; // "PhysX 120 " plus two decimal uint64 values.
     const auto space = hello.find(' ');
     if (space == hello.npos) return {};
     const auto backend = PhysicsBackendFromName(hello.substr(0, space));
-    const auto login = ReadLogin(hello.substr(space + 1));
-    if (!backend || !login) return {};
-    return Request{*backend, *login};
+    hello.remove_prefix(space + 1);
+    const auto next = hello.find(' ');
+    std::uint64_t hz = 0;
+    if (!backend || next == hello.npos || !Number(hello.substr(0, next), hz) || !ValidSimulationHz(hz)) return {};
+    const auto login = ReadLogin(hello.substr(next + 1));
+    if (!login) return {};
+    return Request{*backend, static_cast<std::uint32_t>(hz), *login};
 }
 
 inline std::string Assign(Login login, std::uint64_t seat) {

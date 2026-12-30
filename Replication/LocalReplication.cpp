@@ -262,6 +262,7 @@ struct LocalReplicationServer::Impl {
     bool AdmissionQueued = false;
     std::string Prefix;
     PhysicsBackend Backend{};
+    std::uint32_t SimulationHz = 0;
     std::map<std::uint32_t, Connection> Connections;
 
     std::map<std::uint64_t, std::uint32_t> ByPlayer;
@@ -304,6 +305,7 @@ struct LocalReplicationServer::Impl {
         const auto request = Admission::ParseHello(Prefix, hello);
         if (!request) return false;
         if (request->Backend != Backend) return ReplyAndWait(id, connection, Admission::Mismatch);
+        if (request->SimulationHz != SimulationHz) return ReplyAndWait(id, connection, Admission::RateMismatch);
         const auto login = request->Identity;
         const auto old = ByPlayer.find(login.PlayerId);
         const auto previous = old == ByPlayer.end() ? Connections.end() : Connections.find(old->second);
@@ -416,6 +418,7 @@ ServerHostStatus LocalReplicationServer::Start(IGRuntime& runtime, IScene& scene
     auto& state = *_Impl;
     state.Prefix = Admission::HelloPrefix(launch.InstanceID, asset.Guid, asset.LocalID);
     state.Backend = runtime.GetProjectSettings().PhysicsBackend;
+    state.SimulationHz = runtime.GetProjectSettings().SimulationHz;
     const bool listening = directIPv4.empty() ? state.Channel.Listen(launch.Port)
                                              : state.Channel.ListenDirect(directIPv4, launch.Port);
     if (!listening)
@@ -427,6 +430,7 @@ ServerHostStatus LocalReplicationServer::Start(IGRuntime& runtime, IScene& scene
 }
 
 bool LocalReplicationServer::Receive(ServerHostPhase phase, std::string& error) {
+    GAMESPROUT_CSV_FRAME_SCOPE(Player, "server/net/receive");
     auto& state = *_Impl;
     if (state.Ticking) return Failure(error, "Server replication tick already running");
     TickScope scope(state.Ticking);
@@ -469,6 +473,7 @@ bool LocalReplicationServer::Receive(ServerHostPhase phase, std::string& error) 
 }
 
 bool LocalReplicationServer::Send(ServerHostPhase phase, ServerHostStatus& status, std::string& error) {
+    GAMESPROUT_CSV_FRAME_SCOPE(Player, "server/net/send");
     auto& state = *_Impl;
     if (state.Ticking) return Failure(error, "Server replication tick already running");
     TickScope scope(state.Ticking);
@@ -517,7 +522,7 @@ bool LocalReplicationServer::Send(ServerHostPhase phase, ServerHostStatus& statu
                 if (!state.World.PendingScenePage(connection.Binding.Seat, page))
                     return Failure(error, "Missing pending scene page after replication build");
                 if ((page.Started && !state.Channel.Send(id, Admission::Control(Admission::Start, page.Token))) ||
-                    !state.Channel.Send(id, frame)) {
+                    !state.Channel.SendOwned(id, std::move(frame))) {
                     state.Drop(id);
                     continue;
                 }
@@ -607,6 +612,7 @@ struct LocalReplicationClient::Impl {
     std::string OriginalError;
     IGRuntime* Runtime = nullptr;
     PhysicsBackend Backend{};
+    std::uint32_t SimulationHz = 0;
     IJoinResources* Resources = nullptr;
     std::uint64_t ResourceProgress = 0;
     Page Received;
@@ -732,6 +738,7 @@ struct LocalReplicationClient::Impl {
 
     bool AdvancePreparation(std::string& error) {
         if (Pending == Work::Loading) {
+            GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/resource_poll");
             bool done = false;
             if (!Resources->Poll(done, error)) {
                 error = "Scene resource preparation failed: " + error;
@@ -743,15 +750,23 @@ struct LocalReplicationClient::Impl {
                 if (!Progress(error)) return false;
             }
             if (!done) return true;
-            if (Current == Stage::Snapshot && Runtime->GetProjectSettings().PhysicsBackend != Backend)
-                return Failure(error, "Applied physics backend does not match the scene handshake");
+            if (Current == Stage::Snapshot) {
+                const auto& applied = Runtime->GetProjectSettings();
+                if (applied.PhysicsBackend != Backend)
+                    return Failure(error, "Applied physics backend does not match the scene handshake");
+                if (applied.SimulationHz != SimulationHz)
+                    return Failure(error, "SIMULATION_HZ_MISMATCH: applied SimulationHz differs from the scene handshake");
+            }
             Pending = Work::Assembling;
         }
         if (Pending != Work::Assembling) return true;
         bool finished = false;
-        if (!World.ApplyReceivedScene(Received.Token, finished, error)) {
-            error = "Scene assembly failed: " + error;
-            return false;
+        {
+            GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/assemble");
+            if (!World.ApplyReceivedScene(Received.Token, finished, error)) {
+                error = "Scene assembly failed: " + error;
+                return false;
+            }
         }
         if (!Progress(error)) return false;
         if (!finished) return true;
@@ -802,7 +817,13 @@ struct LocalReplicationClient::Impl {
         ExpectedStart.reset();
         Received = page;
         if (!Progress(error)) return false;
-        if (phase == Phase::Initial) return Queue(ack, error);
+        if (phase == Phase::Initial) {
+            GAMESPROUT_CSV_FRAME_COUNT(Player, "player/join/initial_bytes", bytes.size());
+            return Queue(ack, error);
+        }
+        if (phase == Phase::CatchUp) {
+            GAMESPROUT_CSV_FRAME_COUNT(Player, "player/join/catch_up_bytes", bytes.size());
+        }
         DeferredAck = std::move(ack);
         return Prepare(error);
     }
@@ -814,12 +835,13 @@ LocalReplicationClient::LocalReplicationClient() : _Impl(std::make_unique<Impl>(
 LocalReplicationClient::~LocalReplicationClient() { _Impl->Stop(); }
 
 bool LocalReplicationClient::Start(IGRuntime& runtime, IScene& scene, const ResourceReference& asset,
-                                    const ClientHostLaunch& launch, PhysicsBackend backend,
+                                    const ClientHostLaunch& launch, PhysicsBackend backend, std::uint32_t simulationHz,
                                     Admission::Login login, IJoinResources* resources, std::string& error) {
     if (launch.Transport != "udp" || !IsGameIPv4(launch.Host) || !launch.Port || launch.InstanceID.empty() ||
         !launch.ClientIndex)
         return Failure(error, "Framework replication requires an IPv4 reliable UDP endpoint and a client index");
     if (!login) return Failure(error, "Framework replication requires --player-id and --login-attempt");
+    if (!Admission::ValidSimulationHz(simulationHz)) return Failure(error, "Invalid SimulationHz for replication");
     auto& state = *_Impl;
     if (!resources || state.Resources || state.Current != Impl::Stage::Connecting)
         return Failure(error, "Replication requires a fresh scene resource session");
@@ -832,12 +854,13 @@ bool LocalReplicationClient::Start(IGRuntime& runtime, IScene& scene, const Reso
     state.Port = launch.Port;
     state.SceneId = scene.GetInstanceID();
     state.SceneGuid = asset.Guid;
-    state.Hello = Admission::Hello(state.Prefix, backend, login);
+    state.Hello = Admission::Hello(state.Prefix, backend, simulationHz, login);
     if (state.Hello.empty()) return Failure(error, "Invalid physics backend for replication");
     if (!state.Channel.ConnectDirect(launch.Host, launch.Port))
         return state.LinkFailure(error, state.Channel.LastError());
     state.Runtime = &runtime;
     state.Backend = backend;
+    state.SimulationHz = simulationHz;
     state.Resources = resources;
     return true;
 }
@@ -920,7 +943,10 @@ bool LocalReplicationClient::Impl::Dispatch(std::string& error) {
     GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/dispatch");
     if (Pending == Work::None && (Current == Stage::CatchUp || Current == Stage::Active) &&
         !World.RefreshClient(error)) return false;
-    Channel.Pump();
+    {
+        GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/pump_receive");
+        Channel.Pump();
+    }
     if (!TransportAlive(error)) return false;
     // An earlier blocked slice may have queued script messages. Finish it
     // and dispatch those messages before polling the resumed link again.
@@ -947,6 +973,8 @@ bool LocalReplicationClient::Impl::Dispatch(std::string& error) {
         if (Current == Stage::Assigning) {
             if (std::ranges::equal(event.Data, BytesOf(Admission::Mismatch)))
                 return LinkFailure(error, "PHYSICS_BACKEND_MISMATCH: client and server require the same physics backend");
+            if (std::ranges::equal(event.Data, BytesOf(Admission::RateMismatch)))
+                return LinkFailure(error, "SIMULATION_HZ_MISMATCH: client and server require the same SimulationHz");
             if (std::ranges::equal(event.Data, BytesOf(Admission::Rejected)))
                 return LinkFailure(error, "LOGIN_REJECTED: attempt already used");
             const auto seat = event.Data.empty() ? 0 : Admission::ReadSeat(
@@ -1087,6 +1115,7 @@ bool LocalReplicationClient::Send(std::string& error) {
     // Try writing now. A second dispatch here could invoke scripts between
     // simulation and presentation, so newly read messages wait for Receive.
     if (sending) {
+        GAMESPROUT_CSV_FRAME_SCOPE(Player, "player/net/pump_send");
         state.Channel.Pump();
         if (!state.TransportAlive(error)) return state.CheckDisconnect(error);
     }

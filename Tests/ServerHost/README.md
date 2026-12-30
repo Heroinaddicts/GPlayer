@@ -1,8 +1,8 @@
 # 游戏服务器宿主契约与回环联调
 
-服务器项目可以在同一份 GameLogic 动态库中同时提供两个入口。[脚本入口](../../../GRuntime/Api/RuntimeScriptApi.h)发布脚本和游戏模块目录，当前脚本 ABI 为 20，Runtime ABI 为 10。Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)单独采用 ABI 1。普通项目无须导出服务器入口。使用同版本的 C++20 SDK、目标架构和运行库构建 Player 与 GameLogic。
+服务器项目可以在同一份 GameLogic 动态库中同时提供两个入口。[脚本入口](../../../GRuntime/Api/RuntimeScriptApi.h)发布脚本和游戏模块目录，当前脚本 ABI 为 22，Runtime ABI 为 12。Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)单独采用 ABI 1。普通项目无须导出服务器入口。使用同版本的 C++20 SDK、目标架构和运行库构建 Player 与 GameLogic。
 
-服务器根据版本 3 的项目设置[选择物理后端](../Hosting/README.md#启动时选择物理后端)，可在 `--hosted` 后追加一次 `--physics-backend Jolt` 或 `--physics-backend PhysX`。自定义 Host 仍由项目确定入场规则，内置复制的 `GS.REPL.6` 握手仅用于内置复制连接。
+服务器根据版本 4 的项目设置[选择物理后端](../Hosting/README.md#启动时选择物理后端)，可在 `--hosted` 后追加一次 `--physics-backend Jolt` 或 `--physics-backend PhysX`。自定义 Host 仍由项目确定入场规则，内置复制的 `GS.REPL.7` 握手仅用于内置复制连接。服务器每步推进 `1 / SimulationHz` 秒。自定义 Host 可通过 `GetProjectSettings().SimulationHz` 读取本端频率，并由项目协议核对客户端频率。
 
 宿主类型位于 `GameSproutHost` 命名空间。服务器代码包含 `<GameSproutHost/ServerHostApi.h>`，世界接口仍使用 `GRuntime::IGRuntime`。CMake 项目引入 [HostApi.cmake](../../HostApi.cmake) 后链接 `GameSproutHost::Api`，即可同时使用这两个公开接口。只消费 Runtime 的项目无需引入宿主 SDK。
 
@@ -59,7 +59,7 @@ try {
 独立路径用 [EmptyGameLogic.cpp](EmptyGameLogic.cpp) 提供零脚本、零模块目录。[ServerHost.cpp](ServerHost.cpp) 只导出服务器入口，并为 MSVC 自动链接 `ws2_32.lib`。走[项目脚本工具](../../../Module/ScriptCompiler/Tools/README.md)时只将 `ServerHost.cpp` 导入测试工程的 Assets，保留工具生成的源文件身份与工程程序集身份。不要导入 `EmptyGameLogic.cpp`，脚本工具会生成同名入口。
 
 ```powershell
-& ./Bin/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project"
+& ./Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project"
 if ($LASTEXITCODE) { throw "项目 DLL 构建失败" }
 $projectDll = "$project/Library/ScriptBuild/Build/Output/GameLogic.dll"
 ```
@@ -71,7 +71,7 @@ $projectDll = "$project/Library/ScriptBuild/Build/Output/GameLogic.dll"
 ```powershell
 $sdk = (New-Item -ItemType Directory -Path "$work/sdk").FullName
 foreach ($file in 'GRuntime.dll', 'GRHI.dll', 'SDL3.dll') {
-    Copy-Item -LiteralPath "Bin/PlayerTemplate/Windows/$file" -Destination $sdk
+    Copy-Item -LiteralPath "Bin/Windows_arm64/PlayerTemplate/Windows/$file" -Destination $sdk
 }
 cmake -S $source -B "$work/build" -G "Visual Studio 18 2026" -A ARM64 "-DGRUNTIME_BINARY_DIRECTORY=$sdk"
 cmake --build "$work/build" --config Release --target PlayerServerHostChecks

@@ -42,11 +42,13 @@ public:
     bool Resolve(void* library, const GameSproutHost::ClientHostLaunch&, std::string& error);
     bool Prepare(GRuntime::IGRuntime&, GRuntime::IScene&,
         const GRuntime::ResourceReference&, const GameSproutHost::ClientHostLaunch&,
-        GRuntime::PhysicsBackend backend, Admission::Login login, IJoinResources* resources, std::string& error);
+        GRuntime::PhysicsBackend backend, std::uint32_t simulationHz, Admission::Login login,
+        IJoinResources* resources, std::string& error);
     bool CheckingReplacement() const noexcept { return _Replication && _Replication->CheckingReplacement(); }
     bool Replaced() const noexcept { return _Replication && _Replication->Replaced(); }
     bool UsesReplication() const { return _Replication != nullptr; }
     bool Connected() const { return _Connected; }
+    bool AdmissionPending() const { return (_Started || _Replication) && !_Connected; }
     std::uint64_t JoinProgress() const noexcept;
     bool NeedsExecution() const noexcept;
     bool ExecutionStarted(std::string& error);

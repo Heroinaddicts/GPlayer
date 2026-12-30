@@ -112,6 +112,7 @@ bool Package::Open(const std::filesystem::path& directory, std::string& error) {
     _Scenes = std::move(scenes);
     _GameLogic = manifest["GameLogic"].asBool();
     _Headless = headless;
+    ++_Revision;
     return true;
 }
 
@@ -137,7 +138,15 @@ std::shared_ptr<Package::ReadSession> Package::BeginJoin() {
     _Joining = session;
     _Resident.clear();
     _ResidentOnly = true;
+    ++_Revision;
     return session;
+}
+
+bool Package::ReadSession::Contains(const GRuntime::ResourceReference& ref) const {
+    // Builtin meshes never enter Planned. Recognize the same valid primitives
+    // as PrepareReadPlan before the host queues a task and pauses reception.
+    return GRuntime::GetBuiltinMeshName(ref) ||
+        Planned.contains({PreparedResources::CanonicalGuid(ref.Guid), ref.LocalID});
 }
 
 bool Package::ReadSession::PrepareReadPlan(std::span<const GRuntime::ResourceReference> roots,
@@ -196,6 +205,7 @@ void Package::CancelJoin(const ReadSession& session) noexcept {
     if (_Joining.get() != &session) return;
     _Joining.reset();
     _Resident.clear();
+    ++_Revision;
 }
 
 bool Package::LocateArtifact(const GRuntime::ResourceReference& reference, eAssetType type,
@@ -262,7 +272,12 @@ bool Package::ApplyProjectSettings(GRuntime::IGRuntime& runtime, const GRuntime:
         if (error.empty()) error = "Runtime did not apply the requested physics backend";
         return false;
     }
-    std::cout << "PhysicsBackend=" << selected << std::endl;
+    if (runtime.GetProjectSettings().SimulationHz != settings.SimulationHz) {
+        error = "Game/ProjectSettings.json: Runtime did not apply SimulationHz";
+        return false;
+    }
+    std::cout << "PhysicsBackend=" << selected << '\n'
+              << "SimulationHz=" << settings.SimulationHz << std::endl;
     return true;
 }
 

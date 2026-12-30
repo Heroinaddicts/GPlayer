@@ -9,6 +9,7 @@ class Display final : public GameSproutFramework::ClientScript<Vitals> {
     friend struct GRuntime::Internal::GameplayFactory<Display>;
     explicit Display(GRuntime::IGRuntime*) {}
     int _health = -1, _ownerGold = -1, _tree = -1;
+    bool _firstStep = true;
 
     void OnInitialized(GRuntime::IGRuntime*) override {
         if (GetGameObject()->FindChild("StartupOnly")) {
@@ -17,6 +18,13 @@ class Display final : public GameSproutFramework::ClientScript<Vitals> {
             throw std::runtime_error("Startup deletion missing in first client callback");
         }
         std::printf("INITIAL %.0f %d\n", double(State.Health), int(HasReplica()));
+        std::fflush(stdout);
+    }
+    void FixedUpdate(GRuntime::IGRuntime* runtime, float step) override {
+        if (!_firstStep) return;
+        _firstStep = false;
+        const auto hz = runtime->GetProjectSettings().SimulationHz;
+        std::printf("CLIENT_FIXED_HZ %u\n", step == 1.f / hz ? unsigned(hz) : 0u);
         std::fflush(stdout);
     }
     void Update(GRuntime::IGRuntime*, float) override {

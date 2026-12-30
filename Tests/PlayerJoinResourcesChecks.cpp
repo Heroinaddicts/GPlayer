@@ -74,6 +74,145 @@ bool Finish(GPlayer::JoinResources& loader, std::string& error) {
     return true;
 }
 
+void Plan() {
+    Assets assets;
+    assets.Build();
+    GPlayer::Package package;
+    std::string error;
+    Check(package.Open(assets.Root, error), error);
+    auto session = package.BeginJoin();
+    const auto cube = GRuntime::GetBuiltinMeshReference(GRuntime::PrimitiveType::Cube);
+    const Ref invalid{GRuntime::BuiltinMeshGuid, 99};
+    const std::array roots{cube, Ref{Guid, 1}};
+    Check(session->Contains(cube) &&
+        session->Contains(GRuntime::GetBuiltinMeshReference(GRuntime::PrimitiveType::Quad)),
+        "A builtin mesh would schedule an empty background plan");
+    Check(!session->Contains(invalid) && !session->Contains(roots.back()), "Skipped an unprepared resource");
+    PreparedResources::ReadPlan plan;
+    Check(session->PrepareReadPlan(roots, plan, {}, error), error);
+    Check(plan.Entries.size() == 3, "Mixed plan included a builtin mesh or missed a dependency");
+    PreparedResources::ResidentResources batch;
+    Check(PreparedResources::ReadPrepared(plan, batch, {}, {}, error) &&
+        package.InstallResidentResources(*session, std::move(batch), error), error);
+    Check(session->Contains(cube) && session->Contains({"AAAA1234567890123456789012345678", 3}),
+        "A builtin or a resident dependency still requires a plan");
+    Check(!session->PrepareReadPlan(std::array{invalid}, plan, {}, error) &&
+        error.find(GRuntime::BuiltinMeshGuid) != std::string::npos, "Invalid builtin escaped validation");
+}
+
+void TexturePrefetch() {
+    Assets assets;
+    assets.Build();
+    const Ref id{Guid, 6};
+    const auto path = assets.Path(6);
+    const std::string bytes = "abcdefghijklmnopqrst";
+    Write(path, bytes);
+    std::string error;
+    Json::Value manifest, item;
+    std::ifstream(assets.Root / "Player.json") >> manifest;
+    item["Guid"] = Guid;
+    item["LocalID"] = 6;
+    item["Type"] = static_cast<unsigned>(eAssetType::Texture);
+    item["DataVersion"] = PreparedResources::CurrentDataVersion(eAssetType::Texture);
+    item["Size"] = Json::UInt64(bytes.size());
+    item["Dependencies"] = Json::Value(Json::arrayValue);
+    Check(ProjectSettingsFormat::Parse(R"({"Encoding":"RawBytes","Format":"RGBA8","Width":2,"Height":2,
+        "Mips":[{"Width":2,"Height":2,"RowPitch":8,"Offset":0,"Size":16},
+                {"Width":1,"Height":1,"RowPitch":4,"Offset":16,"Size":4}],
+        "Settings":{"ColorSpace":"Linear","FilterMode":"Trilinear","Anisotropy":4}})",
+        item["Descriptor"], error), error);
+    manifest["Artifacts"].append(item);
+    Write(assets.Root / "Player.json", PreparedResources::JsonText(manifest));
+
+    GPlayer::Package package;
+    GRuntime::IRuntimeResourceProvider& provider = package;
+    auto* uploads = dynamic_cast<GRuntime::ITextureUploadSourceProvider*>(&provider);
+    Check(uploads != nullptr, "Package did not expose the optional texture upload provider");
+    GRuntime::TexturePrefetchSource file;
+    GRuntime::TextureUploadSource source;
+    Check(package.Open(assets.Root, error), error);
+    // Bind every field of the SDK's file descriptor, so extending its aggregate breaks this check.
+    const auto& [filePath, size, width, height, srgb, sampler, format, dimension, levels, mips] = file;
+    Check(provider.ResolveTexturePrefetch(id, file) && fs::u8path(filePath) == path && size == bytes.size() &&
+        width == 2 && height == 2 && !srgb && sampler.MaxAnisotropy == 4 &&
+        format == GRuntime::TexturePixelFormat::RGBA8 && dimension == GRuntime::TextureDimension::Texture2D &&
+        levels == 2 && mips.size() == 2 && mips[1].Offset == 16, "File prefetch descriptor changed");
+    Check(uploads->ResolveTextureUploadSource(id, source) && source.ArtifactPath == filePath &&
+        !source.ArtifactBytes && source.ArtifactSize == size && source.MipLevels == levels &&
+        source.Subresources.size() == mips.size(), "File upload changed or duplicated the source");
+    const auto diskRevision = provider.GetResourceRevision(id);
+    const auto previous = package.BeginJoin();
+    Check(!provider.ResolveTexturePrefetch(id, file) && filePath.empty() && !size && mips.empty() &&
+        !uploads->ResolveTextureUploadSource(id, source) && source.ArtifactPath.empty() &&
+        !source.ArtifactBytes && !source.ArtifactSize && source.Subresources.empty(),
+        "Unprepared join texture fell back to disk");
+    Check(provider.GetResourceRevision(id) != diskRevision, "A file request survived the switch to resident data");
+
+    const auto read = [&](const auto& session, const Ref& root) {
+        PreparedResources::ReadPlan plan;
+        PreparedResources::ResidentResources batch;
+        Check(session->PrepareReadPlan(std::array{root}, plan, {}, error) &&
+            PreparedResources::ReadPrepared(plan, batch, {}, {}, error), error);
+        return batch;
+    };
+    auto stale = read(previous, id);
+    const auto current = package.BeginJoin();
+    Check(!package.InstallResidentResources(*previous, std::move(stale), error) && !error.empty(),
+        "An obsolete join published a texture");
+    auto batch = read(current, id);
+    const auto reject = [&](auto corrupt) {
+        auto bad = batch;
+        corrupt(bad.begin()->second);
+        Check(!package.InstallResidentResources(*current, std::move(bad), error) && !error.empty() &&
+            !uploads->ResolveTextureUploadSource(id, source), "Invalid resident texture became available");
+    };
+    reject([](auto& data) { ++data.DataVersion; });
+    reject([](auto& data) { data.Type = eAssetType::Prefab; });
+    reject([](auto& data) { data.Descriptor["Width"] = 1; });
+    reject([](auto& data) { data.Bytes = std::make_shared<const std::vector<std::uint8_t>>(4); });
+
+    std::weak_ptr<const std::vector<std::uint8_t>> storage = batch.begin()->second.Bytes;
+    Check(package.InstallResidentResources(*current, std::move(batch), error), error);
+    Check(!provider.ResolveTexturePrefetch(id, file) && filePath.empty() && !size,
+        "File prefetch exposed a resident texture while its original file still existed");
+    Check(fs::remove(path), "Cannot remove texture file");
+    const auto revision = provider.GetResourceRevision(id);
+    Check(uploads->ResolveTextureUploadSource(id, source) && source.ArtifactBytes && source.ArtifactBytes == storage.lock() &&
+        source.ArtifactPath.empty() && source.ArtifactSize == bytes.size() && !source.SRGB &&
+        source.Sampler.MaxAnisotropy == 4 && source.MipLevels == 2 && source.Subresources.size() == 2 &&
+        source.Subresources[1].Offset == 16, "Invalid resident mip chain or copied bytes");
+    Check(package.InstallResidentResources(*current, read(current, {Guid, 1}), error), error);
+    package.CancelJoin(*previous);
+    GRuntime::TextureUploadSource again;
+    Check(provider.GetResourceRevision(id) == revision && uploads->ResolveTextureUploadSource(id, again) &&
+        again.ArtifactBytes == source.ArtifactBytes, "An unrelated batch or stale cancel invalidated a texture");
+    GRuntime::TextureRenderData texture;
+    Check(provider.LoadTexture(id, texture, error) && texture.MipLevels == 2 &&
+        std::string(texture.Pixels.begin(), texture.Pixels.end()) == bytes, "Synchronous fallback changed resident bytes");
+
+    Write(path, std::string(bytes.size(), 'z'));
+    package.CancelJoin(*current);
+    Check(provider.GetResourceRevision(id) != revision && !provider.ResolveTexturePrefetch(id, file) &&
+        !uploads->ResolveTextureUploadSource(id, again) &&
+        !again.ArtifactBytes && again.ArtifactPath.empty() && !provider.LoadTexture(id, texture, error) &&
+        !error.empty() && texture.Pixels.empty(), "Cancelled join reused a stale source or disk copy");
+    Check(!storage.expired() && source.ArtifactBytes->back() == 't', "Outstanding texture source lost its bytes");
+    source = {};
+    Check(storage.expired(), "Cancelled join retained texture storage");
+
+    const auto next = package.BeginJoin();
+    Check(package.InstallResidentResources(*next, read(next, id), error) &&
+        uploads->ResolveTextureUploadSource(id, source) && source.ArtifactBytes &&
+        source.ArtifactBytes->back() == 'z', "New join reused the previous payload");
+    const auto beforeOpen = provider.GetResourceRevision(id);
+    storage = source.ArtifactBytes;
+    Check(!package.Open(assets.Root / "missing", error) && provider.GetResourceRevision(id) == beforeOpen,
+        "Failed reopen invalidated a valid join");
+    Check(package.Open(assets.Root, error) && provider.GetResourceRevision(id) != beforeOpen &&
+        uploads->ResolveTextureUploadSource(id, source) && !source.ArtifactBytes &&
+        fs::u8path(source.ArtifactPath) == path && storage.expired(), "Reopen did not retire the resident source");
+}
+
 void Exercise(const char* sdk, std::string_view scenario) {
     Assets assets;
     assets.Build();
@@ -138,13 +277,25 @@ void Exercise(const char* sdk, std::string_view scenario) {
         Check(fs::remove(assets.Path(4)) && resident(4) && resident(3), "Incremental residency failed");
         Check(runtime->GetProjectSettings() == changed, "Configuration applied twice");
         Check(loader.Progress() == first + Assets::Bytes(4).size() + 1, "Read a resident dependency again");
-        Check(loader.Begin(roots, error) && Finish(loader, error), "Repeated request attempted disk access");
+        bool done = false;
+        Check(loader.Begin(roots, error) && loader.Poll(done, error) && done,
+            "A resident page with builtin meshes stalled replication");
     }
 }
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--texture-prefetch") {
+            TexturePrefetch();
+            std::cout << "PASS packaged texture prefetch sources\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--plan") {
+            Plan();
+            std::cout << "PASS local resource planning\n";
+            return 0;
+        }
         Check(argc == 3, "Pass Runtime directory and scenario");
         Exercise(argv[1], argv[2]);
         std::cout << "PASS local resource loading " << argv[2] << '\n';

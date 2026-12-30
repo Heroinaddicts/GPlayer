@@ -53,11 +53,11 @@ ctest --test-dir "$work/check" --output-on-failure --no-tests=error
 
 ## Windows 生成与发布
 
-在 GameSprout 根目录用 PowerShell 运行。下面以 Windows ARM64 Release 和已有的匹配 SDK 为例。
+在 GameSprout 根目录用 PowerShell 运行。下面以 Windows ARM64 Release 和已有的匹配 SDK 为例。Windows x64 本机复测请将本节及后续命令中的 `Windows_arm64` 和 `-A ARM64` 一起改为 `Windows_x64` 和 `-A x64`，使用独立构建目录。指定 `GAMESPROUT_SDK_DIRECTORY` 时，直接传入目标 SDK 所在的完整目录。
 
 ```powershell
 $work = Join-Path $env:TEMP ("gs-server-" + [guid]::NewGuid().ToString("N"))
-$sdk = (Resolve-Path "Bin/PlayerTemplate/Windows").Path
+$sdk = (Resolve-Path "Bin/Windows_arm64/PlayerTemplate/Windows").Path
 cmake -S GameSprout/GPlayer -B "$work/host" -A ARM64 `
     "-DGRUNTIME_BINARY_DIRECTORY=$sdk" "-DGAMESPROUT_GRHI_BINARY_DIRECTORY=$sdk"
 cmake --build "$work/host" --config Release --target GameSproutServer
@@ -72,9 +72,9 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 | `GameLogic.dll` | 必需 `GetGameSproutGameLogic`。内置复制由脚本工具另行导出 `GetGameSproutFrameworkReplicationVersion`，返回 [ReplicationModuleVersion](../../../GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h) 的当前值 3。编辑器的自定义 Host 构建要求同一 DLL 同时提供服务端和客户端入口。 |
 | `Game/Server.json` | 仅含 `{"buildId":"b102","hostProtocol":1}` 这两个字段。按项目替换构建 ID，应与 Hosting 注册值一致。 |
 | `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。Prefab 主产物的 `SourcePath` 为区分大小写的 Assets 相对路径，例如 `Prefabs/Character.prefab`。 |
-| `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置版本 3，顶层 `PhysicsBackend` 必填，取值为 `Jolt` 或 `PhysX`。启动时必须能解析并加载首个启用场景。 |
+| `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置版本 4，`SimulationHz` 必须为 15 至 120 的整数，新项目默认为 60。顶层 `PhysicsBackend` 必填，取值为 `Jolt` 或 `PhysX`。启动时必须能解析并加载首个启用场景。 |
 
-工程用 Runtime ABI 11、脚本 ABI 21 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
+工程用 Runtime ABI 12、脚本 ABI 22 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
 
 ## 启动时选择物理后端
 
@@ -82,17 +82,17 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 
 两端都可追加一次 `--physics-backend Jolt` 或 `--physics-backend=PhysX`，两种写法均支持两个后端，大小写必须一致。服务器仍以 `--hosted` 开头。覆盖只对本进程有效，不修改文件。两端先完整校验项目设置，参数非法、重复、项目字段缺失或所选后端不可用都会导致启动失败，不会改选另一后端。
 
-Runtime 接受设置后，宿主向标准输出单独写一行 `PhysicsBackend=Jolt` 或 `PhysicsBackend=PhysX`。客户端入场回执仍须匹配完整的 `GS_CLIENT_CONNECTED` 行。服务器仍通过原 HTTP 控制面上报就绪、心跳和错误，启动参数和报告不携带额外的 Hosting 字段。
+Runtime 接受设置后，宿主向标准输出分两行写入物理后端（`PhysicsBackend=Jolt` 或 `PhysicsBackend=PhysX`）和模拟频率（如 `SimulationHz=30`）。客户端入场回执仍须匹配完整的 `GS_CLIENT_CONNECTED` 行。服务器仍通过原 HTTP 控制面上报就绪、心跳和错误，启动参数和报告不携带额外的 Hosting 字段。
 
 内置复制由启动方提供 `--player-id` 和 `--login-attempt`，均为无前导零的非零十进制 64 位无符号整数。玩家 ID 跨重连稳定，每次启动的尝试号都要重新生成。`--client-index` 只标识本次启动的进程。自定义 Host 继续使用自己的入场协议，`ClientHostLaunch` 布局不变。
 
 内置客户端和服务器使用同版握手协议。升级时请用同版源码重建两端宿主、Linux 服务器模板和两端游戏包。宿主协议版本与 GameLogic 复制模块 ABI 4 独立管理。Framework 在 `GSR6` 场景页中传递动画状态与显式播放操作。`GSM2` 自定义消息和 `GSE3` 事件使用同一条可靠有序连接，应用层按收到的记录逐次分派。首次入场、重连或重新可见只恢复当前动作。
 
-1. 内置客户端通过可靠有序 UDP 发送 `GS.REPL.6 <实例 ID> <场景 GUID> <场景 LocalID> <选定物理后端> <玩家 ID> <尝试号>`。服务器在分配席位前断开版本不匹配的连接。版本一致时核对实例、场景、物理后端及格式。后端不同会回复 `GS.REPL.6 PHYSICS_BACKEND_MISMATCH`，原连接不受影响。当前没有账号鉴权，仅在可信调试网络使用。
-2. 服务器按接收顺序受理登录。按需分配席位，在线人数可超过启动器本次创建的进程数。同 ID 新尝试受理成功后，立即撤销旧连接并关闭，回复新端 `GS.REPL.6 ASSIGNED <玩家 ID> <尝试号> <席位>`。新端核对身份和尝试号后才使用这个席位开始同步。替换中的旧代次输入、回执和消息全部作废。
+1. 内置客户端通过可靠有序 UDP 发送 `GS.REPL.7 <实例 ID> <场景 GUID> <场景 LocalID> <选定物理后端> <SimulationHz> <玩家 ID> <尝试号>`。服务器在分配席位前断开版本不匹配的连接。版本一致时核对实例、场景、物理后端、十进制模拟频率及格式。后端不同会回复 `GS.REPL.7 PHYSICS_BACKEND_MISMATCH`，模拟频率不同会回复 `GS.REPL.7 SIMULATION_HZ_MISMATCH`。两种拒绝均发生在分配或替换席位前，原连接不受影响。当前没有账号鉴权，仅在可信调试网络使用。
+2. 服务器按接收顺序受理登录。按需分配席位，在线人数可超过启动器本次创建的进程数。同 ID 新尝试受理成功后，立即撤销旧连接并关闭，回复新端 `GS.REPL.7 ASSIGNED <玩家 ID> <尝试号> <席位>`。新端核对身份和尝试号后才使用这个席位开始同步。替换中的旧代次输入、回执和消息全部作废。
 3. 旧客户端收到匹配自身连接的断线通知后，丢弃尚未处理的旧场景页和消息，用独立短连接向原实例查询 `CHECK_REPLACEMENT`。查询携带同一实例、场景、玩家 ID 和旧尝试号，不能占席或触发登录。服务器在本世界内保留最近两分钟、至多 65536 条替换凭据，这个预算只影响退出归因。当前尝试和记录中已替换的尝试不得重复登录。仅在两秒内收到匹配的 `REPLACED` 回执，旧进程才打印 `GS_CLIENT_REPLACED <ClientIndex> <InstanceID> <PlayerId> <LoginAttempt>` 并正常退出。缺少证据时保留原连接错误。两秒只约束断线后的原因查询，入场等待仍按下文处理。
 
-单机、自定义 Host 客户端和服务器照常加载首场景。内置复制客户端只解析配置，从包清单取场景标识，使用空场景连接。服务器在分配席位后发送 `START`，再按页发送可见场景树。客户端只暂存值并逐页确认。服务器收到有效末页确认后发送 `COMPLETE`。客户端暂停本连接的逻辑收包，通过本地资源任务读取所需依赖，随后应用项目设置，分帧装配场景并启动物理。成功后调用 `Resume` 恢复接收回调，再将 `CLIENT_SCENE_READY` 入队。已有消息在后续更新中按预算派发。服务器交付暂停期间的变化，客户端成功应用后确认追平。服务器将 `READY` 入队后提交入席，计入在线人数。这四种场景控制帧使用 `GS.REPL.6` 前缀，控制名后跟一个空格和四个大端 UInt64，依次是世界、连接、轮次和页序号。
+单机、自定义 Host 客户端和服务器照常加载首场景。内置复制客户端只解析配置，从包清单取场景标识，使用空场景连接。服务器在分配席位后发送 `START`，再按页发送可见场景树。客户端只暂存值并逐页确认。服务器收到有效末页确认后发送 `COMPLETE`。客户端暂停本连接的逻辑收包，通过本地资源任务读取所需依赖，随后应用项目设置，分帧装配场景并启动物理。成功后调用 `Resume` 恢复接收回调，再将 `CLIENT_SCENE_READY` 入队。已有消息在后续更新中按预算派发。服务器交付暂停期间的变化，客户端成功应用后确认追平。服务器将 `READY` 入队后提交入席，计入在线人数。这四种场景控制帧使用 `GS.REPL.7` 前缀，控制名后跟一个空格和四个大端 UInt64，依次是世界、连接、轮次和页序号。
 
 等待期间底层网络接收、发送、可靠 UDP 确认、心跳和断线检测继续工作。资源准备和入场期间，复制宿主按阶段限制游戏输入、命令和请求。客户端收到 `READY` 后继续等待首份完整玩家名册，校验本机玩家 ID 后才恢复正常帧循环并报告 `GS_CLIENT_CONNECTED`。此时允许本机尚无角色。仅本机角色和控制权均有效时开放输入。断线会结束本次会话，重连使用新的连接标识重新申请席位。
 
@@ -101,6 +101,8 @@ Runtime 接受设置后，宿主向标准输出单独写一行 `PhysicsBackend=J
 场景树包含本地资源引用。宿主在开包时校验 Prefab 路径并建立内存索引。路径缺失、重复或包含绝对路径、反斜线、空段、`.`、`..` 时开包失败。运行中查询路径只读取索引，产物从本机包内按 GUID 与 LocalID 加载。缺失时报告错误，无网络下载。
 
 同一连接最多有一批场景树等待确认。等待时长只用于提醒，用户未选择退出时继续同步，不因入场耗时断开连接。重复回执不能推进下一页。待确认期间该连接保留自己的基线，其余连接独立前进。单连接每次分发最多 24 条消息，已处理字节达到 512 KiB 后留到下次继续，单条合法大消息可完整处理。业务请求及客户端事件、回复仍有每次 8 次的回调上限。
+
+`Player.FrameworkReplication` 在隔离副本中让 30 Hz 客户端登录 30 Hz 服务器，再由 60 Hz 客户端用同一玩家 ID 尝试替换。后者必须报 `SIMULATION_HZ_MISMATCH` 并以退出码 1 结束，原玩家仍在线。夹具还会在两端脚本首次 `FixedUpdate` 时核实实际步长，分别覆盖 30 Hz 与默认 60 Hz。
 
 双后端构建在 [check_replication.py](check_replication.py) 的常规参数后加 `--physics-backends` 单独复测。脚本检查平台默认值，再用临时包验证两种项目设置和双向启动覆盖。后端不同的客户端在握手时即被拒绝，须报告 `PHYSICS_BACKEND_MISMATCH` 并以退出码 1 结束。此时服务器人数仍为零，客户端尚未应用项目设置，不能出现 `PhysicsBackend=`、场景同步进度、连接成功或脚本执行记录。随后用同一玩家身份和匹配的后端重试，再加入第二个客户端，核对两端的物理后端、入场、人数和项目文件内容。
 
@@ -116,7 +118,7 @@ Runtime 接受设置后，宿主向标准输出单独写一行 `PhysicsBackend=J
 
 ## 服务器固定步调度
 
-内置复制和自定义 Host 共用 [服务端模拟循环](../../Server/ServerMain.cpp)。每步推进 1/60 秒。宿主按单调时钟从上一个截止点累加步长。若模拟、收发或调度延迟已经用完本步预算，立即开始下一步，并从当前时刻重新计时，丢弃积压的追帧时间。
+内置复制和自定义 Host 共用 [服务端模拟循环](../../Server/ServerMain.cpp)。每步推进 `1 / SimulationHz` 秒。模拟频率在执行期锁定，服务器按实际完成的固定步计数。宿主按单调时钟从上一个截止点累加步长。若模拟、收发或调度延迟已经用完本步预算，立即开始下一步，并从当前时刻重新计时，丢弃积压的追帧时间。
 
 Windows 服务器为每个模拟循环复用一个[高精度等待定时器](../../Server/ServerStepWait.h)，每次只设置剩余等待时间。定时器不可用、等待失败或提前唤醒时，使用 `sleep_until` 等到原截止点。整个过程不忙等，也不改变系统计时精度。实际步频仍受每步工作量和系统调度影响。
 
@@ -130,7 +132,7 @@ Windows 开启 `GAMESPROUT_TEST_SERVER` 后，构建 `ServerHostingPackage` 并�
 
 1. Hosting 通过标准输入管道发送单行 UTF-8 JSON 后关闭写端。Server 在加载项目前验证回环控制地址、启动期限、代次、构建、协议和预留端点。凭据不得经由命令行或日志传递。
 2. 宿主加载场景并调用 `BeginExecution`，随后在同一线程调用一次项目 `Start`。项目自行绑定分配的 TCP 或 UDP 端口，准备资源并返回 `Starting` 或 `Ready`。不能更换端口。端口冲突用 `Failed`、`bind`、`PORT_IN_USE` 报告。
-3. 宿主以 60 Hz 固定步推进世界，`EndFrame` 成功后调用项目 `Tick`。项目就绪且至少完成一步仿真后才上报 `ready`。控制面确认前始终传入 `Starting`，项目不得接入玩家。仅在 `Serving` 回调中允许接入。回调不得阻塞主循环，不能跨线程使用 Runtime。
+3. 宿主按项目的 `SimulationHz` 固定步推进世界，`EndFrame` 成功后调用项目 `Tick`。项目就绪且至少完成一步仿真后才上报 `ready`。控制面确认前始终传入 `Starting`，项目不得接入玩家。仅在 `Serving` 回调中允许接入。回调不得阻塞主循环，不能跨线程使用 Runtime。
 4. 主线程在每个成功固定步后采集累计步数和当前连接人数。人数稳定时，控制器确认上一条报告后约 5 秒再发心跳。服务期间人数变化会提前触发心跳，具体时序见下节。授权失效、过期、旧代次被拒或收到 `stop` 时，宿主停止推进世界并执行关闭。
 5. 收到 `drain` 后永不恢复接入。项目在 `Draining` 中完成已有连接的交接与退出，全部完成且当前人数为零时返回 `Drained`。任何阶段的 `Failed` 都会结束该进程。每次进入 `Start` 都配对一次 `Stop`，包括启动失败及空项目状态。项目负责释放监听和后台任务。宿主再执行 `EndExecution`、销毁 Runtime、卸载 DLL，最后才报告 `drained`。Hosting 还须核实进程已退出才能归还资源。
 
@@ -304,7 +306,7 @@ $bundle = (New-Item -ItemType Directory -Path "$work/service").FullName
 go -C "$hosting" build -mod=readonly -o "$bundle/package-digest.exe" ./cmd/package-digest
 go -C "$hosting/Deps/GoEngine-Services/GFoundation" build -mod=readonly -o "$bundle/GFoundation.exe" .
 go -C "$hosting" build -mod=readonly -buildmode=c-shared -o "$bundle/Hosting.dll" ./cmd/hosting
-$compiler = (Resolve-Path "Bin/Tools/GameSproutScriptBuild.exe").Path
+$compiler = (Resolve-Path "Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe").Path
 cmake -S GameSprout/GPlayer -B "$work/check" -A ARM64 `
     "-DGAMESPROUT_TEST_REPLICATION_COMPILER=$compiler" `
     "-DGAMESPROUT_TEST_HOSTING_SOURCE=$hosting" "-DGAMESPROUT_TEST_HOSTING_BUNDLE=$bundle"

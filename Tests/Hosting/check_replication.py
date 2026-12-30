@@ -420,6 +420,41 @@ def local_server(server, *, bind=None, options=()):
         srv.finish()
 
 
+def simulation_rates(server, players):
+    # Use only staged copies. The second client keeps its 60 Hz default and
+    # attempts to replace a live 30 Hz player with the same player ID.
+    server_path = server.parent / "Game/ProjectSettings.json"
+    client_path = (players[0].parent.parent / "Resources" if MAC else players[0].parent) / "Game/ProjectSettings.json"
+    originals = {path: path.read_bytes() for path in (server_path, client_path)}
+    try:
+        for path, data in originals.items():
+            document = json.loads(data)
+            assert document["Version"] == 4 and document["SimulationHz"] == 60, path
+            write_json(path, dict(document, SimulationHz=30))
+        with local_server(server) as (stack, srv, port, count):
+            srv.expect("SimulationHz=30")
+            srv.expect("SERVER_FIXED_HZ 30")
+            good = start_client(stack, players, 1, 100, port, "inst-1")
+            good.check("SimulationHz=", ["30"])
+            good.expect("CLIENT_FIXED_HZ 30")
+            count(1)
+            wrong = launch_client(stack, players, 2, port, "inst-1", LOOPBACK, player_id=1)
+            wrong.finish(1)
+            assert any("SIMULATION_HZ_MISMATCH" in line for line in wrong.lines), wrong.lines
+            for prefix in ("SimulationHz=", "PhysicsBackend=", "GS_CLIENT_SYNC_PROGRESS ",
+                           "GS_CLIENT_CONNECTED ", "INITIAL ", "VIEW ", "CLIENT_FIXED_HZ "):
+                wrong.check(prefix, [])
+            count(1)
+            assert good.child.poll() is None, good.lines
+            good.child.stdin.write(b"stop\n")
+            good.child.stdin.flush()
+            good.finish()
+    finally:
+        for path, data in originals.items():
+            path.write_bytes(data)
+    print("PASS 30 Hz admission and mismatched replacement rejected before seat assignment")
+
+
 def physics_backends(root, server, players):
     # Only the temporary fixture changes its project default. The two hosts
     # must not rewrite it, even on failed admission or after an override.
@@ -473,6 +508,7 @@ def run(root, args, logic):
     if args.physics_backends:
         return physics_backends(root, server, players)
     check_interrupted_join(players)
+    simulation_rates(server, players)
     if sys.platform == "win32":
         direct_connection(server, players)
         # Only the game listener is wildcard. The control protocol is still
@@ -486,6 +522,7 @@ def run(root, args, logic):
     host = server.parent
     with local_server(server) as (stack, srv, port, count):
         srv.expect("RULE 0 100 0 0")
+        srv.expect("SERVER_FIXED_HZ 60")
 
         def step(number, values):
             (host / "rule-step.txt").write_text(str(number), encoding="ascii")
@@ -496,6 +533,7 @@ def run(root, args, logic):
         # admission. The same world updates and exactly-once assertions apply.
         route.drop["up"].set()
         a = start_client(stack, players, 1, 100, route.port, "inst-1")
+        a.expect("CLIENT_FIXED_HZ 60")
         assert route.dropped["up"] == 1
         for gate in route.drop.values():
             gate.set()

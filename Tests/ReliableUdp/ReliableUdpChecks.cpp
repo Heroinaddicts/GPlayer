@@ -120,7 +120,10 @@ void Backpressure() {
     REQUIRE(!sender.CanQueueGameplay(id, 1) && sender.CanQueueGameplay(id, 0));
     REQUIRE(sender.Send(id, b));
     REQUIRE(!sender.Send(id, Bytes{1}) && sender.LastError() == "send queue full");
-    Wait([&] { pair.Pump(); return sender.Send(id, a); });
+    auto retry = a;
+    REQUIRE(!sender.SendOwned(id, std::move(retry)) && sender.LastError() == "send queue full" && retry == a);
+    Wait([&] { pair.Pump(); return sender.SendOwned(id, std::move(retry)); });
+    REQUIRE(retry.empty());
     // Pump without polling, then observe the entire published byte budget
     // in a single drain. On a slow machine the first drain can be smaller.
     for (int i = 0; i < 300; ++i) {

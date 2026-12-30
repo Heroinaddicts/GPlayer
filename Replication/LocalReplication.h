@@ -42,7 +42,8 @@ public:
     ~LocalReplicationClient();
     bool Start(GRuntime::IGRuntime&, GRuntime::IScene&,
                const GRuntime::ResourceReference&, const GameSproutHost::ClientHostLaunch&,
-               GRuntime::PhysicsBackend backend, Admission::Login login, IJoinResources* resources, std::string& error);
+               GRuntime::PhysicsBackend backend, std::uint32_t simulationHz, Admission::Login login,
+               IJoinResources* resources, std::string& error);
     bool CheckingReplacement() const noexcept;
     bool Replaced() const noexcept;
     // Resources are borrowed until destruction. Only new milestones advance

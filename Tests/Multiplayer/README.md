@@ -4,7 +4,7 @@
 
 ## 启动与状态
 
-使用 Runtime ABI 11、脚本 ABI 21 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置复制的 `GS.REPL.6` 握手。
+使用 Runtime ABI 12、脚本 ABI 22 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置复制的 `GS.REPL.7` 握手。自定义协议可从 `GetProjectSettings().SimulationHz` 读取本端模拟频率，由项目自行在准入时核对两端频率。
 
 Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)使用 ABI 1，[客户端入口](../../Api/GameSproutHost/ClientHostApi.h)使用 ABI 2。两者都在 `GameSproutHost` 命名空间中。包含 `<GameSproutHost/ServerHostApi.h>` 和 `<GameSproutHost/ClientHostApi.h>`，用同一版 SDK 重建 GameLogic 和 Player。独立 CMake 项目可引入 [HostApi.cmake](../../HostApi.cmake) 并链接 `GameSproutHost::Api`。
 
@@ -46,7 +46,7 @@ macOS 使用[服务器夹具的回环验收命令](../ServerHost/README.md#macos
 $work = Join-Path $env:TEMP ("GS-Multiplayer-" + [guid]::NewGuid().ToString("N"))
 $sdk = (New-Item -ItemType Directory -Path "$work/sdk").FullName
 foreach ($file in 'GRuntime.dll', 'GRHI.dll', 'SDL3.dll') {
-    Copy-Item -LiteralPath "Bin/PlayerTemplate/Windows/$file" -Destination $sdk
+    Copy-Item -LiteralPath "Bin/Windows_arm64/PlayerTemplate/Windows/$file" -Destination $sdk
 }
 cmake -S GameSprout/GPlayer/Tests -B "$work/tests" -G "Visual Studio 18 2026" -A ARM64 "-DGRUNTIME_BINARY_DIRECTORY=$sdk"
 cmake --build "$work/tests" --config Release --target PlayerHostSdkBoundaryChecks PlayerMultiplayerChecks PlayerServerHostChecks
@@ -58,7 +58,7 @@ ctest --test-dir "$work/tests" -C Release -R '^Player\.HostContract\.' --no-test
 另用只导入该示例、无脚本类型及游戏模块的测试工程复测，先将 `$project` 设为该工程绝对路径。项目和源文件需要有效的工程程序集身份及脚本元数据。
 
 ```powershell
-& ./Bin/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project"
+& ./Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project"
 if ($LASTEXITCODE) { throw "GameLogic 构建失败" }
 & "$work/tests/Multiplayer/Release/PlayerMultiplayerChecks.exe" $sdk "$project/Library/ScriptBuild/Build/Output/GameLogic.dll"
 if ($LASTEXITCODE) { throw "多人联调失败" }

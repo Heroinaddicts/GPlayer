@@ -42,6 +42,21 @@ public:
     virtual bool SetVSyncCount(int count) = 0;
 };
 
+// Optional window service extension. Cross-cast Application::Find(runtime)
+// with dynamic_cast<IFramePacingControl*> and borrow only for this callback.
+// Missing services and older Players return nullptr. Both methods are for the
+// owner thread only and return false on other threads without changing state.
+class GRUNTIME_PUBLIC_TYPE IFramePacingControl {
+public:
+    virtual ~IFramePacingControl() = default;
+    // Off by default. The request takes effect at the next frame boundary.
+    // A software-capped Player with spare time may wait before rendering
+    // for steadier presentation at the cost of some input-to-display latency.
+    virtual bool SetFrameSmoothing(bool enabled) = 0;
+    // Returns the request even when the current presentation mode prevents it.
+    virtual bool GetFrameSmoothing() const = 0;
+};
+
 inline constexpr std::uint32_t ClientHostABIVersion = 2;
 inline constexpr const char* ClientHostEntryName = "GetGameSproutClientHost";
 

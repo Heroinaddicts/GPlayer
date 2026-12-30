@@ -29,6 +29,37 @@ struct TemporaryPackage {
 using PlayerFixture::Write;
 using PlayerFixture::WriteStartupScene;
 
+void CheckSimulationRate(GPlayer::Package& package, const fs::path& path) {
+    GRuntime::RuntimeProjectSettings settings, loaded;
+    Check(settings.SimulationHz == 60, "Unexpected default simulation rate");
+    std::string error;
+    for (auto hz : {15u, 30u, 59u, 60u, 120u}) {
+        settings.SimulationHz = hz;
+        const auto document = ProjectSettingsFormat::EncodeDocument(settings);
+        Check(document["Version"].asUInt() == 4 && document["SimulationHz"].asUInt() == hz,
+            "Package omitted the simulation rate");
+        Write(path, PreparedResources::JsonText(document));
+        Check(package.ReadProjectSettings(loaded, error, DefaultBackend) && loaded == settings, error);
+    }
+    auto document = ProjectSettingsFormat::EncodeDocument(settings);
+    const auto reject = [&](const char* field) {
+        Write(path, PreparedResources::JsonText(document));
+        Check(!package.ReadProjectSettings(loaded, error, DefaultBackend) && loaded == settings &&
+            error.find("ProjectSettings.json") != error.npos && error.find(field) != error.npos,
+            std::string("Bad package not rejected atomically: ") + field + " " + error);
+    };
+    document.removeMember("SimulationHz");
+    reject("SimulationHz");
+    for (const auto& invalid : {Json::Value(14), Json::Value(121), Json::Value(-1), Json::Value("30"),
+                                Json::Value(30.0), Json::Value(30.5), Json::Value(false), Json::Value()}) {
+        document["SimulationHz"] = invalid;
+        reject("SimulationHz");
+    }
+    document["SimulationHz"] = 30;
+    document["Version"] = 3;
+    reject("Version");
+}
+
 void CheckPrefabIndex(const fs::path& directory) {
     const auto path = directory / "Player.json";
     Json::Value manifest;
@@ -118,21 +149,28 @@ int main(int argc, char** argv) {
         GPlayer::Package package;
         std::string error;
         Check(package.Open(fixture.Directory, error), error);
+        if (argc == 2 && std::string_view(argv[1]) == "--simulation-rate") {
+            CheckSimulationRate(package, fixture.Directory / "ProjectSettings.json");
+            return 0;
+        }
         std::unique_ptr<GRuntime::IGRuntime> runtime(Export(RUNTIME_LIBRARY_DIRECTORY));
         Check(runtime != nullptr, "Cannot load the matching Runtime SDK");
         runtime->SetResourceProvider(&package);
         Check(runtime->GetProjectSettings().AntiAliasing == Mode::Off, "Runtime default must be Off");
         Check(runtime->GetProjectSettings().PhysicsBackend == DefaultBackend, "Runtime platform default mismatch");
+        Check(runtime->GetProjectSettings().SimulationHz == 60, "Unexpected Runtime simulation rate");
         const auto defaultName = ProjectSettingsFormat::PhysicsBackendName(DefaultBackend);
         const auto path = fixture.Directory / "ProjectSettings.json";
         GRuntime::RuntimeProjectSettings settings;
+        settings.SimulationHz = 30;
         settings.Tags.push_back({1, "Player"});
         settings.NextTagID = 2;
         for (const auto& [mode, name] : {std::pair{Mode::SSAA2x, "SSAA2x"},
                  std::pair{Mode::Off, "Off"}, std::pair{Mode::SSAA4x, "SSAA4x"}}) {
             settings.AntiAliasing = mode;
             const auto encoded = ProjectSettingsFormat::EncodeDocument(settings);
-            Check(encoded["Version"].asUInt() == 3 && encoded["AntiAliasing"] == name &&
+            Check(encoded["Version"].asUInt() == 4 && encoded["SimulationHz"].asUInt() == 30 &&
+                encoded["AntiAliasing"] == name &&
                 encoded["PhysicsBackend"] == defaultName, "Unexpected packaged settings format");
             Write(path, PreparedResources::JsonText(encoded));
             Check(package.LoadProjectSettings(*runtime, error), error);
@@ -188,7 +226,7 @@ int main(int argc, char** argv) {
             reject("AntiAliasing");
         }
         document["AntiAliasing"] = "Off";
-        document["Version"] = 4;
+        document["Version"] = 3;
         Write(path, PreparedResources::JsonText(document));
         reject("Version");
         Check(fs::remove(path), "Cannot remove packaged settings");

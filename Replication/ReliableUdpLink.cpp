@@ -398,6 +398,14 @@ bool ReliableUdpLink::CanQueueGameplay(std::uint32_t id, std::size_t frameBytes)
 }
 
 bool ReliableUdpLink::Send(std::uint32_t id, std::span<const std::uint8_t> data) {
+    return Enqueue(id, data, nullptr);
+}
+
+bool ReliableUdpLink::SendOwned(std::uint32_t id, Bytes&& data) {
+    return Enqueue(id, data, &data);
+}
+
+bool ReliableUdpLink::Enqueue(std::uint32_t id, std::span<const std::uint8_t> data, Bytes* owner) {
     auto& s = *_State;
     auto* peer = s.Find(id);
     if (!peer || !peer->Connected) return s.Fail("peer is not connected");
@@ -405,7 +413,15 @@ bool ReliableUdpLink::Send(std::uint32_t id, std::span<const std::uint8_t> data)
     if (peer->Out.size() >= MaxQueuedFrames || data.size() > MaxQueuedBytes - peer->OutBytes)
         return s.Fail("send queue full");
     try {
-        peer->Out.emplace_back(data.begin(), data.end());
+        // Keep the byte budget exact even if the caller reused a larger
+        // scratch buffer. Allocate the queue entry before taking ownership.
+        if (owner && owner->capacity() == data.size()) {
+            peer->Out.emplace_back();
+            peer->Out.back().swap(*owner);
+        } else {
+            peer->Out.emplace_back(data.begin(), data.end());
+            if (owner) owner->clear();
+        }
     } catch (const std::bad_alloc&) {
         return s.Fail("cannot allocate reliable UDP send buffer");
     }

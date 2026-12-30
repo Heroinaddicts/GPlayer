@@ -35,9 +35,7 @@ public:
     class ReadSession {
     public:
         // Owner thread between loads; a planner task never runs concurrently.
-        bool Contains(const GRuntime::ResourceReference& ref) const {
-            return Planned.contains({PreparedResources::CanonicalGuid(ref.Guid), ref.LocalID});
-        }
+        bool Contains(const GRuntime::ResourceReference& ref) const;
         bool PrepareReadPlan(std::span<const GRuntime::ResourceReference> roots,
             PreparedResources::ReadPlan& plan, const std::function<bool()>& cancelled, std::string& error);
     private:
@@ -59,7 +57,7 @@ public:
     }
     bool HasGameLogic() const { return _GameLogic; }
     bool Headless() const { return _Headless; }
-    std::uint64_t GetRevision() const override { return 1; }
+    std::uint64_t GetRevision() const override { return _Revision; }
 
 private:
     bool LocateArtifact(const GRuntime::ResourceReference&, eAssetType, Artifact&, std::string&) override;
@@ -67,6 +65,9 @@ private:
 
     std::shared_ptr<const Catalog> _Catalog = std::make_shared<Catalog>();
     std::shared_ptr<ReadSession> _Joining;
+    // One immutable source per open package or join. An incremental batch
+    // only adds new identities and cannot replace an existing artifact.
+    std::uint64_t _Revision = 1;
     bool _ResidentOnly = false;
     PreparedResources::ResidentResources _Resident;
     std::map<std::string, GRuntime::ResourceReference> _Prefabs;

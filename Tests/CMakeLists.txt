@@ -12,6 +12,7 @@ target_compile_definitions(PlayerProjectSettingsChecks PRIVATE
 
 enable_testing()
 add_test(NAME Player.ProjectSettings COMMAND PlayerProjectSettingsChecks)
+add_test(NAME Player.SimulationRate COMMAND PlayerProjectSettingsChecks --simulation-rate)
 add_test(NAME Player.PrefabPaths COMMAND PlayerProjectSettingsChecks --prefab-paths)
 set_tests_properties(Player.ProjectSettings PROPERTIES TIMEOUT 30)
 
@@ -24,6 +25,8 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "L
     target_include_directories(PlayerJoinResourcesChecks PRIVATE ..)
     target_link_libraries(PlayerJoinResourcesChecks PRIVATE ObjectDocument::ObjectDocument
         PreparedResources::PreparedResources GRuntime::GRuntimeApi Foundation::StandaloneTask)
+    add_test(NAME Player.JoinResources.Plan COMMAND PlayerJoinResourcesChecks --plan)
+    add_test(NAME Player.JoinResources.TexturePrefetch COMMAND PlayerJoinResourcesChecks --texture-prefetch)
     foreach(scenario IN ITEMS Resident Failure Cancel)
         add_test(NAME Player.JoinResources.${scenario} COMMAND PlayerJoinResourcesChecks
             "$<TARGET_FILE_DIR:GRuntime::GRuntime>" ${scenario})
@@ -39,8 +42,9 @@ add_executable(PlayerHostSdkBoundaryChecks HostSdkBoundaryChecks.cpp)
 target_link_libraries(PlayerHostSdkBoundaryChecks PRIVATE GameSproutHost::Api)
 add_test(NAME Player.HostContract.SdkBoundary COMMAND PlayerHostSdkBoundaryChecks)
 
+find_package(Threads REQUIRED)
 add_executable(PlayerFramePacingChecks FramePacingChecks.cpp ../FramePacing.cpp)
-target_link_libraries(PlayerFramePacingChecks PRIVATE GameSproutHost::Api)
+target_link_libraries(PlayerFramePacingChecks PRIVATE GameSproutHost::Api Threads::Threads)
 add_test(NAME Player.FramePacing COMMAND PlayerFramePacingChecks)
 
 if((WIN32 OR CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$") AND NOT GRUNTIME_STATIC)

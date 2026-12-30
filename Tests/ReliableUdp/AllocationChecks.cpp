@@ -10,10 +10,12 @@
 namespace {
 // Only the owner thread is armed, never the Foundation network worker.
 thread_local bool FailNext = false;
+thread_local std::size_t PayloadSize = 0, PayloadAllocations = 0;
 }
 
 void* operator new(std::size_t size) {
     if (std::exchange(FailNext, false)) throw std::bad_alloc();
+    if (PayloadSize && size >= PayloadSize) ++PayloadAllocations;
     if (auto* memory = std::malloc(size ? size : 1)) return memory;
     throw std::bad_alloc();
 }
@@ -58,6 +60,34 @@ int main() try {
     Require(!FailNext && !sent && !client.LastError().empty(), "send allocation must reject the frame");
     Require(client.Send(local, bytes), "retry after allocation failure");
     Require(Next(server, client, Type::Frame).Data == bytes, "retry payload");
+
+    // A scene page arrives in a caller-owned copy. Only the borrowed form
+    // should allocate a second payload, even when the link must fragment it.
+    const std::vector<std::uint8_t> page(128 * 1024, 17);
+    const std::vector<std::uint8_t> nextPage(page.size(), 19);
+    auto owned = nextPage;
+    Require(!client.SendOwned(0, std::move(owned)) && owned == nextPage, "rejected send consumed the page");
+    PayloadSize = page.size();
+    Require(client.Send(local, page), "borrowed page");
+    const auto borrowed = std::exchange(PayloadAllocations, 0);
+    Require(client.SendOwned(local, std::move(owned)) && owned.empty(), "owned page");
+    PayloadSize = 0;
+    Require(borrowed && !PayloadAllocations, "owned send copied the payload");
+    std::printf("Page bytes=%zu, borrowed payload allocations=%zu, owned=%zu\n",
+                page.size(), borrowed, PayloadAllocations);
+    Require(Next(server, client, Type::Frame).Data == page, "borrowed page payload");
+    Require(Next(server, client, Type::Frame).Data == nextPage, "owned page payload");
+
+    // A scratch buffer with excess capacity must not retain that capacity
+    // in the bounded queue. The caller can retry if copying it fails.
+    owned.reserve(page.size() * 2);
+    owned.assign(bytes.begin(), bytes.end());
+    FailNext = true;
+    Require(!client.SendOwned(local, std::move(owned)) && !FailNext && owned == bytes,
+            "allocation failure consumed scratch bytes");
+    Require(client.SendOwned(local, std::move(owned)) && owned.empty() && owned.capacity() >= page.size() * 2,
+            "queue retained scratch capacity");
+    Require(Next(server, client, Type::Frame).Data == bytes, "scratch payload");
 
     // A terminal notification already has storage even when no further
     // allocations are possible. The same ID cannot fire a second event.

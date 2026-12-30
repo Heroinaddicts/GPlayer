@@ -178,6 +178,7 @@ void Exercise(const char* directory) {
         "Window settings leaked between Runtime instances");
     Check(runtime->BeginExecution(error), error);
     Check(ConfigureWindow(runtime.get()), "GameLogic could not update the unlocked window settings");
+    Check(policy.GetFrameSmoothing(), "GameLogic did not reach this window's optional pacing control");
     Check(policy.GetSettings().TargetFrameRate == 120 && policy.GetSettings().BackgroundFrameRate == 30,
         "Wrong application received frame settings");
 
@@ -249,7 +250,7 @@ void Exercise(const char* directory) {
     auto plan = policy.Decide(state.Focused, false, false);
     Check(plan.Advance && plan.Visible && plan.Fps == 30, "Unfocused window did not keep running");
     MultiplayerHud hud;
-    FrameSchedule schedule;
+    FrameSchedule schedule{runtime->GetProjectSettings().SimulationHz};
     FrameSchedule::Time now{};
     int updates = 0, frames = 0;
     while (now <= FrameSchedule::Time{} + 1s) {

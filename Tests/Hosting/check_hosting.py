@@ -106,6 +106,8 @@ def invalid_packages(server, port):
             ("Player.json", "GameLogic", False, "SERVER_PROFILE_REQUIRED"),
             ("ProjectSettings.json", "PhysicsBackend", None, "INVALID_PROJECT_SETTINGS"),
             ("ProjectSettings.json", "PhysicsBackend", "physx", "INVALID_PROJECT_SETTINGS"),
+            ("ProjectSettings.json", "SimulationHz", None, "INVALID_PROJECT_SETTINGS"),
+            ("ProjectSettings.json", "SimulationHz", 121, "INVALID_PROJECT_SETTINGS"),
         ):
             path = root / "Game" / file
             before = path.read_bytes()
@@ -124,8 +126,8 @@ def invalid_packages(server, port):
             finally:
                 output = finish(child, 1)
                 path.write_bytes(before)
-            if field == "PhysicsBackend":
-                assert "Game/ProjectSettings.json:" in output and "PhysicsBackend" in output, output
+            if field in ("PhysicsBackend", "SimulationHz"):
+                assert "Game/ProjectSettings.json:" in output and field in output, output
                 assert "Opened headless world" not in output, output
         library = root / LOGIC
         library.unlink()

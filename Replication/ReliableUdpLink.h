@@ -52,6 +52,9 @@ public:
     // Success copies a whole frame, including an empty one. When LastError()
     // is "send queue full", pump and retry the rejected frame.
     bool Send(std::uint32_t peer, std::span<const std::uint8_t> data);
+    // Transfer an owned frame. Success empties data. On failure the caller
+    // keeps the original contents, including when the queue cannot allocate.
+    bool SendOwned(std::uint32_t peer, std::vector<std::uint8_t>&& data);
     // Non-reserving probe. Leave half the per-peer queue for control and
     // replication traffic. Send still checks the full transport budget.
     bool CanQueueGameplay(std::uint32_t peer, std::size_t frameBytes) const noexcept;
@@ -69,6 +72,7 @@ public:
     const std::string& LastError() const;
 
 private:
+    bool Enqueue(std::uint32_t peer, std::span<const std::uint8_t> data, std::vector<std::uint8_t>* owner);
     struct State;
     std::unique_ptr<State> _State;
 };
