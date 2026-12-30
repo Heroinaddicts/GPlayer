@@ -8,11 +8,12 @@ for tool in cmake ninja clang clang++ flock rsync readelf; do
     command -v "$tool" >/dev/null || fail "Linux builder needs $tool. Install the dependencies in Platforms/Linux/README.md."
 done
 case "$(uname -m)" in
-    aarch64) architecture="AArch64" ;;
-    x86_64) architecture="Advanced Micro Devices X86-64" ;;
+    aarch64) platform=Linux_arm64; architecture="AArch64" ;;
+    x86_64) platform=Linux_x64; architecture="Advanced Micro Devices X86-64" ;;
     *) fail "Linux Player supports ARM64 and x86_64 builders." ;;
 esac
-cache="$HOME/.cache/gamesprout-linux-player"
+# This guest builds natively. A shared home must not reuse another ABI's Ninja cache.
+cache="$HOME/.cache/gamesprout-linux-player/$platform"
 mkdir -p "$cache"
 exec 9>"$cache/build.lock"
 flock 9
@@ -48,9 +49,11 @@ configure -S "$source/GRHI" -B "$cache/GRHIBuild" "-DSDL3_DIR=$sdl_config" \
     "-DGAMESPROUT_GRHI_OUTPUT_DIRECTORY=$sdk"
 cmake --build "$cache/GRHIBuild" --parallel "$jobs"
 configure -S "$source/GRuntime" -B "$cache/RuntimeBuild" \
+    "-DGAMESPROUT_SDK_DIRECTORY=$runtime" \
     "-DGAMESPROUT_GRHI_BINARY_DIRECTORY=$sdk" "-DGRUNTIME_OUTPUT_DIRECTORY=$runtime"
 cmake --build "$cache/RuntimeBuild" --parallel "$jobs"
 configure -S "$source/GPlayer" -B "$cache/PlayerBuild" "-DSDL3_DIR=$sdl_config" \
+    "-DGAMESPROUT_SDK_DIRECTORY=$runtime" \
     "-DGAMESPROUT_GRHI_BINARY_DIRECTORY=$sdk" "-DGRUNTIME_BINARY_DIRECTORY=$runtime"
 cmake --build "$cache/PlayerBuild" --parallel "$jobs"
 printf '%s\n' "$fingerprint" > "$cache/fingerprint"

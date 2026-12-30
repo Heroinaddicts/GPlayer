@@ -40,7 +40,7 @@ def stage_portable_sources(project: Path, platform: Path, sdl: Path, logic: str,
         shutil.copy2(engine / "Foundation" / name, foundation)
     tools = native / "GameSprout/Tools"
     tools.mkdir(exist_ok=True)
-    for name in ("GameSproutSDKDirectories.cmake", "GameSproutTracy.cmake",
+    for name in ("GameSproutPlatform.cmake", "GameSproutSDKDirectories.cmake", "GameSproutTracy.cmake",
                  "FrameTiming.h", "FrameTimingTracy.cpp"):
         shutil.copy2(engine / "Tools" / name, tools / name)
     # PreparedResources uses these schema headers without linking an Editor module.

@@ -79,9 +79,10 @@ endforeach()
 set(runtime "${BUILD_DIRECTORY}/Runtime")
 set(server "${BUILD_DIRECTORY}/Server")
 set(sdk "${runtime}/sdk")
+# Both projects consume this build's Linux x64 SDK, even on an ARM64 builder.
+list(APPEND options "-DGAMESPROUT_SDK_DIRECTORY=${sdk}")
 execute_process(COMMAND "${CMAKE_COMMAND}" -S "${source}/GRuntime" -B "${runtime}"
-    ${options} "-DGAMESPROUT_SDK_DIRECTORY=${sdk}"
-    "-DGRUNTIME_OUTPUT_DIRECTORY=${sdk}" ${physics_options}
+    ${options} "-DGRUNTIME_OUTPUT_DIRECTORY=${sdk}" ${physics_options}
     COMMAND_ERROR_IS_FATAL ANY)
 execute_process(COMMAND "${CMAKE_COMMAND}" --build "${runtime}" --target GRuntime
     COMMAND_ERROR_IS_FATAL ANY)

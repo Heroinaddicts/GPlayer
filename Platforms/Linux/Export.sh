@@ -95,7 +95,7 @@ host_tar --exclude=Bin --exclude=build --exclude=Build --exclude='cmake-build-*'
     --exclude=.DS_Store --exclude=.git --exclude=Tests -cf "$source_archive" \
     -C "$root" GPlayer GRuntime GRHI GPhysics ObjectDocument PreparedResources \
     Foundation/ParallelBuild.cmake Foundation/BuildParallel.cmake.in Foundation/Utils/JsonCpp \
-    Tools/GameSproutSDKDirectories.cmake \
+    Tools/GameSproutPlatform.cmake Tools/GameSproutSDKDirectories.cmake \
     Tools/GameSproutTracy.cmake Tools/FrameTiming.h Tools/FrameTimingTracy.cpp \
     Module/Shared/AnimationDefinition.h Module/Shared/AvatarMaskDefinition.h \
     Module/Shared/AnimationImportSettingsJson.h Module/Shared/PhysicsMaterialDefinition.h \
