@@ -224,6 +224,7 @@ void Test(Library library, const char* sdk) {
     std::unique_ptr<IGRuntime> runtime(Export(sdk));
     Check(runtime && runtime->RegisterLogListener(&audit), "Cannot load matching Runtime SDK");
     std::string error;
+    Check(runtime->SetScriptExecutionDomain(ScriptExecutionDomain::Server, error), error);
     Check(runtime->ReplaceGameLogicTypes({}, {}, {}, error), error);
     Check(runtime->CreateScene("Server") && runtime->BeginExecution(error), error);
     Exercise(*api, *runtime, audit);

@@ -10,20 +10,24 @@ if(APPLE)
 else()
     set(fixture_type MODULE)
 endif()
-add_library(PlayerMultiplayerFixture ${fixture_type} Multiplayer.cpp ../ServerHost/EmptyGameLogic.cpp)
-target_link_libraries(PlayerMultiplayerFixture PRIVATE GameSproutHost::Api)
-if(WIN32)
-    target_link_libraries(PlayerMultiplayerFixture PRIVATE ws2_32)
-endif()
-set_target_properties(PlayerMultiplayerFixture PROPERTIES
-    OUTPUT_NAME GameLogic
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Fixture/$<CONFIG>"
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Fixture/$<CONFIG>"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/Fixture/$<CONFIG>")
+function(gplayer_add_multiplayer_fixture target folder)
+    add_library(${target} ${fixture_type} Multiplayer.cpp ../ServerHost/EmptyGameLogic.cpp)
+    target_link_libraries(${target} PRIVATE GameSproutHost::Api)
+    if(WIN32)
+        target_link_libraries(${target} PRIVATE ws2_32)
+        set_target_properties(${target} PROPERTIES PREFIX "")
+    endif()
+    set_target_properties(${target} PROPERTIES
+        OUTPUT_NAME GameLogic
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${folder}/$<CONFIG>"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${folder}/$<CONFIG>"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${folder}/$<CONFIG>")
+endfunction()
 
-if(WIN32)
-    set_target_properties(PlayerMultiplayerFixture PROPERTIES PREFIX "")
-endif()
+gplayer_add_multiplayer_fixture(PlayerMultiplayerFixture Fixture)
+gplayer_add_multiplayer_fixture(PlayerMultiplayerServerFixture ServerFixture)
+target_compile_definitions(PlayerMultiplayerServerFixture PRIVATE TEST_SERVER_TARGET)
+add_dependencies(PlayerMultiplayerFixture PlayerMultiplayerServerFixture)
 
 add_executable(PlayerMultiplayerChecks MultiplayerChecks.cpp)
 target_link_libraries(PlayerMultiplayerChecks PRIVATE GameSproutHost::Api)
@@ -35,5 +39,5 @@ if(TARGET GRuntime)
     add_dependencies(PlayerMultiplayerChecks GRuntime)
 endif()
 add_test(NAME Player.HostContract.Multiplayer COMMAND PlayerMultiplayerChecks
-    "$<TARGET_FILE_DIR:GRuntime::GRuntime>" "$<TARGET_FILE:PlayerMultiplayerFixture>")
+    "$<TARGET_FILE_DIR:GRuntime::GRuntime>" "$<TARGET_FILE:PlayerMultiplayerFixture>" "$<TARGET_FILE:PlayerMultiplayerServerFixture>")
 set_tests_properties(Player.HostContract.Multiplayer PROPERTIES TIMEOUT 60)

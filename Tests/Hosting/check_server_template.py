@@ -12,13 +12,12 @@ def fixtures(root):
     for name in ("GPlayer/Platforms/Linux/BuildServerTemplate.cmake",
                  "GPlayer/Platforms/Linux/CheckServerMarkers.cmake",
                  "GPlayer/Platforms/Linux/ReplicationWire.cpp", "GPlayer/Api/ReplicationWire.h",
-                 "Tools/LinuxReplicationVersion.cmake", "GRuntime/Api/RuntimeTypeVisibility.h",
-                 "GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h",
-                 "GameSproutFramework/Api/GameSproutFramework/Schema.h"):
+                 "Tools/LinuxFrameworkVersion.cmake", "GRuntime/Api/RuntimeTypeVisibility.h",
+                 "GameSproutFramework/Api/GameSproutFramework/FrameworkApi.h"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, root / name)
 
-    assert (player / "Server/ServerMain.cpp").read_text().count("GSF_EMBED_REPLICATION_VERSION();") == 1
+    assert (player / "Server/ServerMain.cpp").read_text().count("GSF_EMBED_FRAMEWORK_VERSION();") == 1
     assert (player / "CMakeLists.txt").read_text().count("Platforms/Linux/ReplicationWire.cpp") == 1
     (root / "GRuntime/runtime.cpp").write_text("const char* sample() { return PHYSICS_SELECTION; }\n")
     (root / "GRuntime/CMakeLists.txt").write_text("""
@@ -58,18 +57,19 @@ def check(root):
     fixtures(root)
     build, out = root / "build", root / "output"
     installer = root / "GPlayer/Platforms/Linux/BuildServerTemplate.cmake"
-    api = root / "GameSproutFramework/Api/GameSproutFramework/ReplicationApi.h"
+    api = root / "GameSproutFramework/Api/GameSproutFramework/FrameworkApi.h"
     header = api.read_text()
-    literal = re.search(r"\bReplicationModuleVersion\s*=\s*(\d+)u\s*;", header)
+    literal = re.search(r"\bFrameworkModuleVersion\s*=\s*(\d+)u\s*;", header)
     version = int(literal[1])
+    assert version == 7
     next_version = version + 1 if version < 0xffffffff else version - 1
-    marker = f"GSREPL:{version:010d}!\0".encode("ascii")
-    changed = f"GSREPL:{next_version:010d}!\0".encode("ascii")
+    marker = f"GSFRWK:{version:010d}!\0".encode("ascii")
+    changed = f"GSFRWK:{next_version:010d}!\0".encode("ascii")
     wire_api = root / "GPlayer/Api/ReplicationWire.h"
     wire_header = wire_api.read_text()
     wire_literal = re.search(r'#define\s+GPLAYER_REPLICATION_WIRE_TAG\s+"GS\.REPL\.(\d+)"', wire_header)
     wire = f"GS.REPL.{wire_literal[1]}\0".encode("ascii")
-    assert wire == b"GS.REPL.7\0"
+    assert wire == b"GS.REPL.9\0"
     names = {"GameSproutServer", "libGRuntime.so"}
 
     def contents():
@@ -90,21 +90,21 @@ def check(root):
             assert ("physics=" + selection + "\0").encode() in contents()["libGRuntime.so"], result.stdout
         print("PASS", label)
 
-    def fake(data, kind="const", section=".gsrepl"):
+    def fake(data, kind="const", section=".gsframework"):
         octets = ", ".join(map(str, data))
         return (f'[[gnu::used, gnu::retain, gnu::section("{section}")]] '
                 f'{kind} char example[] = {{{octets}}};')
 
-    run("marker elsewhere in ELF", fake(marker, section=".decoy"), "exactly one .gsrepl", emit_wire=False)
+    run("marker elsewhere in ELF", fake(marker, section=".decoy"), "exactly one .gsframework", emit_wire=False)
     out.mkdir()
     for name in names:
         shutil.copyfile(build / "Stripped" / name, out / name)
-    run("wrong version", fake(changed), "Incorrect .gsrepl")
-    run("nonzero terminator", fake(marker[:-1] + b"x"), "Incorrect .gsrepl")
+    run("wrong version", fake(changed), "Incorrect .gsframework")
+    run("nonzero terminator", fake(marker[:-1] + b"x"), "Incorrect .gsframework")
     run("repeated marker", fake(marker * 2), "19-byte read-only")
     run("writable section", fake(marker, kind=""), "19-byte read-only")
     run("extra terminator", fake(marker + b"\0"), "19-byte read-only")
-    declaration = "#include <GameSproutFramework/ReplicationApi.h>\nGSF_EMBED_REPLICATION_VERSION();"
+    declaration = "#include <GameSproutFramework/FrameworkApi.h>\nGSF_EMBED_FRAMEWORK_VERSION();"
     run("missing wire section", declaration, "exactly one .gswire", emit_wire=False)
     for label, payload, kind, message in (
         ("old wire", b"GS.REPL.2\0", "const", "Incorrect .gswire"),
@@ -115,8 +115,8 @@ def check(root):
         run(label, declaration + "\n" + fake(payload, kind, ".gswire"), message, emit_wire=False)
     run("replace old unmarked pair", declaration)
     assert marker in contents()["GameSproutServer"] and wire in contents()["GameSproutServer"]
-    run("previous GS.REPL.6 wire cannot replace the current pair",
-        declaration + "\n" + fake(b"GS.REPL.6\0", section=".gswire"), "Incorrect .gswire", emit_wire=False)
+    run("previous GS.REPL.8 wire cannot replace the current pair",
+        declaration + "\n" + fake(b"GS.REPL.8\0", section=".gswire"), "Incorrect .gswire", emit_wire=False)
     jolt, physx = root / "Jolt source", root / "PhysX source"
     for path in (jolt / "Build/CMakeLists.txt", physx / "physx/include/foundation/PxPhysicsVersion.h"):
         path.parent.mkdir(parents=True)

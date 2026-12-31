@@ -20,7 +20,6 @@ void Check(bool passed, const std::string& reason) {
 }
 
 void CheckCapture(const char* directory, SDL_Window* window) {
-    int cancellations = 0;
     PlayerInput input;
     input.SetWindow(window);
     std::unique_ptr<IGRuntime> runtime(Export(directory));
@@ -54,8 +53,7 @@ void CheckCapture(const char* directory, SDL_Window* window) {
     auto ordinaryEscape = [&](InputCursorMode mode) {
         Check(runtime->SetCursorMode(mode), "Cannot set test cursor mode");
         key(SDL_SCANCODE_ESCAPE, true);
-        Check(state.Focused && state.GetKey(InputKey::Escape).Pressed && state.CursorMode == mode &&
-            !cancellations, "Esc was intercepted outside multiplayer capture");
+        Check(state.Focused && state.GetKey(InputKey::Escape).Pressed && state.CursorMode == mode, "Esc was intercepted outside multiplayer capture");
         key(SDL_SCANCODE_ESCAPE, false);
         runtime->CompleteInputFrame();
     };
@@ -63,13 +61,13 @@ void CheckCapture(const char* directory, SDL_Window* window) {
     auto clickThrough = [] { return SDL_GetHintBoolean(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, false); };
     focus(SDL_EVENT_WINDOW_FOCUS_GAINED);
     ordinaryEscape(InputCursorMode::Locked);
-    input.EnableMultiplayerEscape([&] { ++cancellations; });
+    input.EnableMultiplayerEscape();
     ordinaryEscape(InputCursorMode::Normal);
     ordinaryEscape(InputCursorMode::Hidden);
     Check(runtime->SetCursorMode(InputCursorMode::Locked) && SDL_SetWindowRelativeMouseMode(window, false),
         "Cannot simulate a dropped SDL lock");
     key(SDL_SCANCODE_ESCAPE, true);
-    Check(state.GetKey(InputKey::Escape).Pressed && !cancellations, "Stale lock intercepted Esc");
+    Check(state.GetKey(InputKey::Escape).Pressed, "Stale lock intercepted Esc");
     key(SDL_SCANCODE_ESCAPE, false);
     focus(SDL_EVENT_DID_ENTER_BACKGROUND);
     focus(SDL_EVENT_DID_ENTER_FOREGROUND);
@@ -79,19 +77,16 @@ void CheckCapture(const char* directory, SDL_Window* window) {
     FramePolicy policy;
     Check(policy.SetRunInBackground(false), "Cannot configure foreground-only simulation");
     for (auto mode : {InputCursorMode::Locked, InputCursorMode::Confined}) {
-        const int before = cancellations;
         Check(runtime->SetCursorMode(mode), "Cannot capture dummy mouse");
         key(SDL_SCANCODE_W, true);
         button(true);
         key(SDL_SCANCODE_ESCAPE, true, true);
         key(SDL_SCANCODE_ESCAPE, true, false, true);
-        Check(state.Focused && state.GetKey(InputKey::W).Held && state.GetMouseButton(InputMouseButton::Left).Held &&
-            cancellations == before, "Repeated or foreign Esc cancelled the game");
+        Check(state.Focused && state.GetKey(InputKey::W).Held && state.GetMouseButton(InputMouseButton::Left).Held, "Repeated or foreign Esc cancelled the game");
         runtime->CompleteInputFrame();
         key(SDL_SCANCODE_ESCAPE, true);
         Check(!state.Focused && state.FocusLostThisFrame && !state.GetKey(InputKey::Escape).Pressed &&
-            state.GetKey(InputKey::W).Released && state.GetMouseButton(InputMouseButton::Left).Released &&
-            cancellations == before + 1, "Captured Esc did not release gameplay and cancel pending input");
+            state.GetKey(InputKey::W).Released && state.GetMouseButton(InputMouseButton::Left).Released, "Captured Esc did not release gameplay input");
         Check(clickThrough() && state.CursorMode == InputCursorMode::Normal && SDL_CursorVisible() &&
             !SDL_GetWindowRelativeMouseMode(window) && !SDL_GetWindowMouseGrab(window),
             "Esc left the SDL cursor captured");
@@ -118,8 +113,7 @@ void CheckCapture(const char* directory, SDL_Window* window) {
         button(true, SDL_PEN_MOUSEID);
         button(true, 1, true);
         key(SDL_SCANCODE_W, true);
-        Check(plan().Advance && !state.Focused && !state.GetKey(InputKey::W).Held && !runtime->SetCursorMode(mode) &&
-            cancellations == before + 1, "Focus, visibility or synthetic input stole the cursor");
+        Check(plan().Advance && !state.Focused && !state.GetKey(InputKey::W).Held && !runtime->SetCursorMode(mode), "Focus, visibility or synthetic input stole the cursor");
         button(true);
         Check(state.Focused && !clickThrough() && state.CursorMode == InputCursorMode::Normal &&
             !state.GetMouseButton(InputMouseButton::Left).Pressed && !state.GetMouseButton(InputMouseButton::Left).Held,
@@ -138,14 +132,13 @@ void CheckCapture(const char* directory, SDL_Window* window) {
     key(SDL_SCANCODE_ESCAPE, true);
     button(true);
     button(false);
-    Check(state.Focused && state.FocusLostThisFrame && !state.GetMouseButton(InputMouseButton::Left).Pressed &&
-        cancellations == 3, "Same-pump resume swallowed cancellation or leaked a click");
+    Check(state.Focused && state.FocusLostThisFrame && !state.GetMouseButton(InputMouseButton::Left).Pressed, "Same-pump resume lost focus transition or leaked a click");
     runtime->SetInputOutputHandler(InputOutputTarget::Window, nullptr, nullptr);
     for (const bool detach : {true, false}) {
         {
             PlayerInput pending;
             pending.SetWindow(window);
-            pending.EnableMultiplayerEscape([&] { ++cancellations; });
+            pending.EnableMultiplayerEscape();
             runtime->SetInputOutputHandler(InputOutputTarget::Window, &PlayerInput::Output, &pending);
             runtime->SubmitInputEvent({InputEventType::FocusGained});
             Check(runtime->SetCursorMode(InputCursorMode::Locked), "Cannot capture before shutdown");

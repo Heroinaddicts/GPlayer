@@ -102,7 +102,7 @@ bool RectValue(float value) {
 void PlayerInput::SetWindow(SDL_Window* window) {
     if (window == _Window) return;
     EndRelease();
-    _CancelInput = {};
+    _MultiplayerEscape = false;
     _ResumeButton.reset();
     _PenAxes.clear();
     _Warp.reset();
@@ -131,12 +131,11 @@ void PlayerInput::OnVisibilityChanged(IGRuntime& runtime, bool visible) {
 
 bool PlayerInput::ReleaseCapture(IGRuntime& runtime, Uint64 timestamp) {
     const auto& state = runtime.GetInputState();
-    if (!_CancelInput || !state.Focused) return false;
+    if (!_MultiplayerEscape || !state.Focused) return false;
     const bool locked = state.CursorMode == InputCursorMode::Locked && SDL_GetWindowRelativeMouseMode(_Window);
     const bool confined = state.CursorMode == InputCursorMode::Confined && SDL_GetWindowMouseGrab(_Window);
     if ((!locked && !confined) || !Focus(runtime, false, timestamp)) return false;
     _Release = Release::Foreground;
-    _CancelInput();
     // SDL normally discards the click that brings an inactive window forward.
     // Accept it only while the Player is waiting to resume, then consume it here.
     if (!SDL_GetHintBoolean(SDL_HINT_MOUSE_FOCUS_CLICKTHROUGH, false)) {

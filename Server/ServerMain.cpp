@@ -2,10 +2,13 @@
 #include "HostingControl.h"
 #include "PackagedGameLogic.h"
 #include "PlayerPackage.h"
+#include "PlayerLog.h"
 #include "PhysicsLaunch.h"
-#include "Replication/LocalReplication.h"
+#include "Replication/GameLogicDriver.h"
+#include <Transport/ServiceLink.h>
 #include "Replication/GameLogicSymbol.h"
-#include <GameSproutFramework/ReplicationApi.h>
+#include <GameSproutFramework/FrameworkApi.h>
+#include <Session.h>
 #include "../../Tools/FrameTimingOptions.h"
 #if defined(_WIN32)
 #include "ServerStepWait.h"
@@ -22,7 +25,7 @@
 #include <optional>
 #include <thread>
 
-GSF_EMBED_REPLICATION_VERSION();
+GSF_EMBED_FRAMEWORK_VERSION();
 
 namespace {
 using namespace GameSproutHost;
@@ -63,6 +66,7 @@ fs::path BinaryDirectory() {
 }
 
 class World {
+    GPlayer::PlayerLog Log;
     GPlayer::Package Package;
     std::unique_ptr<IGRuntime> Runtime;
 #if defined(_WIN32)
@@ -71,7 +75,8 @@ class World {
     void* Library = nullptr;
 #endif
     const ServerHostAPI* Host = nullptr;
-    std::unique_ptr<GPlayer::LocalReplicationServer> Replication;
+    std::unique_ptr<GFramework::Transport::ServerTransport> Transport;
+    std::optional<GFramework::Session> ProjectServices;
     void* Project = nullptr;
     bool Executing = false, Started = false, Initialized = false;
     std::uint32_t Players = 0;
@@ -120,6 +125,7 @@ public:
         const auto utf8 = root.u8string();
         Runtime.reset(Export(std::string(utf8.begin(), utf8.end())));
         if (!Runtime) throw Failure{"load", "RUNTIME_LOAD_FAILED"};
+        if (!Runtime->RegisterLogListener(&Log)) throw Failure{"init", "RUNTIME_LOG_LISTENER_FAILED"};
         if (!Runtime->SetScriptExecutionDomain(ScriptExecutionDomain::Server, error))
             throw Failure{"init", "SCRIPT_DOMAIN_FAILED"};
         Runtime->SetResourceProvider(&Package);
@@ -143,20 +149,23 @@ public:
         Library = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #endif
         if (!Library) throw Failure{"load", "GAME_LOGIC_LOAD_FAILED"};
-        const auto driver = GPlayer::ResolveMultiplayerDriver(Library);
+        const auto driver = GPlayer::ResolveMultiplayerDriver(Library, GPlayer::GameLogicTarget::Server);
         if (driver == GPlayer::MultiplayerDriver::VersionMismatch)
-            throw Failure{"load", "REPLICATION_VERSION_MISMATCH"};
+            throw Failure{"load", "FRAMEWORK_VERSION_MISMATCH"};
+        if (driver == GPlayer::MultiplayerDriver::TargetMismatch)
+            throw Failure{"load", "FRAMEWORK_TARGET_MISMATCH"};
         if (!directIPv4.empty() && driver != GPlayer::MultiplayerDriver::Framework)
             throw Failure{"init", "DIRECT_GAME_REQUIRES_FRAMEWORK"};
         if (driver == GPlayer::MultiplayerDriver::Invalid)
-            throw Failure{"load", "REPLICATION_HOST_ABI"};
+            throw Failure{"load", "FRAMEWORK_HOST_ABI"};
         if (driver == GPlayer::MultiplayerDriver::Framework) {
-            Replication = std::make_unique<GPlayer::LocalReplicationServer>();
+            Transport = std::make_unique<GFramework::Transport::ServerTransport>();
         } else {
             const auto host = reinterpret_cast<fGetServerHost>(GPlayer::GameLogicSymbol(Library, ServerHostEntryName));
             Host = host ? host() : nullptr;
             if (!Host || Host->Version != ServerHostABIVersion || !Host->Start || !Host->Tick || !Host->Stop)
                 throw Failure{"load", "SERVER_HOST_ABI"};
+            if (!ProjectServices.emplace().BeginServer(*Runtime, error)) throw Failure{"init", "FRAMEWORK_START_FAILED"};
         }
         if (!GPlayer::RegisterPackagedGameLogic(*Runtime, Library, error))
             throw Failure{"load", "GAME_LOGIC_ABI"};
@@ -164,17 +173,17 @@ public:
         IScene* scene = nullptr;
         if (!Package.LoadFirstScene(*Runtime, scene, error) || !scene) throw Failure{"load", "SCENE_LOAD_FAILED"};
         scene->SetSimulationEnabled(true);
-        if (Replication)
-            Apply(Replication->Start(*Runtime, *scene, Package.FirstSceneReference(), control.Launch(), directIPv4),
+        if (Transport)
+            Apply(Transport->Start(*Runtime, Package.FirstSceneReference(), control.Launch(), directIPv4),
                   ServerHostPhase::Starting);
         if (!control.Poll() || !Runtime->BeginExecution(error)) throw Failure{"init", "BEGIN_EXECUTION_FAILED"};
         Executing = true;
         if (!control.Poll()) throw Failure{"init", "START_CANCELLED"};
         ServerHostStatus status;
-        if (Replication) {
+        if (Transport) {
             // Script instances now exist, and no simulation step has run yet.
-            if (!Replication->Send(ServerHostPhase::Starting, status, error))
-                throw Failure{"init", "REPLICATION_BASELINE_FAILED"};
+            if (!Transport->Send(ServerHostPhase::Starting, status, error))
+                throw Failure{"init", "REPLICATION_START_FAILED"};
         } else {
             Started = true;
             Host->Start(Runtime.get(), control.Launch(), Project, status);
@@ -197,8 +206,9 @@ public:
         std::uint64_t progress = 0;
         std::string error;
         while (!Interrupted && control.Poll()) {
-            // Let this fixed step consume commands already available on the link.
-            if (Replication && !Replication->Receive(control.Phase(), error))
+            // Only a project host needs a local service pump. The built-in link owns its session.
+            if (ProjectServices && !ProjectServices->Pump(error)) throw Failure{"run", "FRAMEWORK_PUMP_FAILED"};
+            if (Transport && !Transport->Receive(control.Phase(), error))
                 throw Failure{"run", error == "REPLICATION_LISTENER_FAILED" ? error : "REPLICATION_RECEIVE_FAILED"};
             Runtime->AdvanceFrame(step, 1, step, 0);
             Runtime->CompleteInputFrame();
@@ -206,8 +216,8 @@ public:
             ++progress;
             if (!control.Poll()) return false;
             ServerHostStatus status;
-            if (Replication) {
-                if (!Replication->Send(control.Phase(), status, error)) throw Failure{"run", "REPLICATION_SEND_FAILED"};
+            if (Transport) {
+                if (!Transport->Send(control.Phase(), status, error)) throw Failure{"run", "REPLICATION_SEND_FAILED"};
             } else {
                 Host->Tick(Runtime.get(), Project, control.Phase(), status);
             }
@@ -227,7 +237,7 @@ public:
 
     bool Shutdown() {
         bool success = true;
-        Replication.reset();
+        Transport.reset();
         if (Started) {
             Started = false;
             Host->Stop(Runtime.get(), Project);
@@ -238,7 +248,9 @@ public:
             std::string error;
             success = Runtime->EndExecution(error);
         }
+        ProjectServices.reset();
         // Scene destruction can still call GameLogic's script Release methods.
+        if (Runtime) Runtime->UnregisterLogListener(&Log);
         Runtime.reset();
         if (Library) {
 #if defined(_WIN32)
@@ -307,7 +319,7 @@ int main(int argc, char** argv) {
         directIPv4 = arg.substr(prefix.size());
         // The wildcard is a bind address only. Client destinations and the
         // private Hosting control endpoint retain their own validation.
-        valid = directIPv4 == "0.0.0.0" || GPlayer::IsGameIPv4(directIPv4);
+        valid = directIPv4 == "0.0.0.0" || GFramework::Transport::IsGameIPv4(directIPv4);
     }
     if (!valid) {
         std::cerr << "GameSproutServer requires --hosted [--direct-ipv4=A.B.C.D] [--physics-backend Jolt|PhysX]\n";

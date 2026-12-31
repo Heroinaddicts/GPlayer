@@ -37,7 +37,7 @@ def compile_project(root, tool, scripts=Path(__file__).parent / "Replication"):
     assets.mkdir(parents=True, exist_ok=True)
     (root / "Info").mkdir(exist_ok=True)
     write_json(root / "Info/GameLogic.json", {"Version": 1, "Guid": "f00112233445566778899aabbccddeef"})
-    # The scene fixture binds the first two source GUIDs to the server and client scripts.
+    # Project scripts are modules. Neither source is a scene component.
     names = ["Rules.h", "Display.h"]
     names.extend(sorted(p.name for p in scripts.glob("*.h") if p.name not in names))
     names.extend(("Rules.cpp", "Display.cpp"))
@@ -49,9 +49,19 @@ def compile_project(root, tool, scripts=Path(__file__).parent / "Replication"):
         write_json(assets / (name + ".meta"), {"Version": 1, "ImporterType": "Script",
                                                 "Guid": str(n) + "00112233445566778899aabbccddeef"})
     env = dict(os.environ, PATH=str(tool.parent.parent) + os.pathsep + os.environ["PATH"])
-    subprocess.run([tool, f"--ProjectRoot={root}"], check=True, timeout=160, env=env,
-                   creationflags=NO_WINDOW)
-    return root / "Library/ScriptBuild/Build/Output" / LOGIC
+    outputs = []
+    for target, folder in (("client", "ScriptBuild"), ("server", "ScriptBuildServer")):
+        subprocess.run([tool, f"--ProjectRoot={root}", "--target", target], check=True,
+                       timeout=160, env=env, creationflags=NO_WINDOW)
+        build = root / "Library" / folder
+        marker = build / "Sources/GameLogic.target"
+        if marker.read_bytes() != (target + "\n").encode("ascii"):
+            raise RuntimeError(f"Unexpected target in {marker}")
+        module = build / "Build/Output" / LOGIC
+        if not module.is_file():
+            raise FileNotFoundError(module)
+        outputs.append(module)
+    return tuple(outputs)
 
 
 class Process:
@@ -68,8 +78,8 @@ class Process:
         for line in self.child.stdout:
             value = line.decode(errors="replace").rstrip()
             self.lines.append(value)
-            if value.startswith(("RULE ", "INITIAL ", "VIEW ", "GS_CLIENT_CONNECTED ", "GATE ", "REPLY ",
-                                 "TIMELINE ", "READY ", "AUTHORITY ", "SIGNAL ", "DONE ")):
+            if value.startswith(("RULE ", "INITIAL ", "LOCAL ", "GS_CLIENT_CONNECTED ",
+                                 "SAMPLE ")):
                 print(self.name, value, flush=True)
 
     def expect(self, line):
@@ -78,6 +88,10 @@ class Process:
             if self.child.poll() is not None or time.monotonic() > deadline:
                 raise AssertionError((self.name, line, self.child.poll(), self.lines[-20:]))
             time.sleep(.01)
+
+    def check_log(self, record):
+        matches = [s for s in self.lines if s.startswith("Trace ") and s.endswith(record)]
+        assert len(matches) == 1, (self.name, record, matches, self.lines[-20:])
 
     def check(self, prefix, expected):
         values = [s.removeprefix(prefix) for s in self.lines if s.startswith(prefix)]
@@ -109,20 +123,20 @@ def prepare_packages(root, args, logic, *, clients=("a", "b"), with_assets=False
     mode = "--replication-assets" if with_assets else "--replication"
     subprocess.run([args.fixture, host, mode], check=True, timeout=10,
                    creationflags=NO_WINDOW)
-    server = stage(host, args.server, logic)
+    client_logic, server_logic = logic
+    server = stage(host, args.server, server_logic)
     mesh = {"Guid": "a9dccaec0efe4b41876aacd10835c2a8", "LocalID": 17} if with_assets else None
-    players = [stage(root / name, args.player, logic, game=host / "Game", scene_mesh=mesh)
+    players = [stage(root / name, args.player, client_logic, game=host / "Game", scene_mesh=mesh)
                for name in clients]
-    for exe in players:
-        # Keep the manifest and all local resources. A replication client must
-        # never open the startup scene, including before it can contact a server.
-        game = (exe.parent.parent / "Resources" if MAC else exe.parent) / "Game"
-        scene = json.loads((game / "Player.json").read_bytes())["Scenes"][0]
-        (game / "Artifact" / f"{scene['Guid']}_{scene['LocalID']}.gsasset").unlink()
-    for name in (RUNTIME, LOGIC):
-        hashes = {hashlib.sha256((exe.parent / name).read_bytes()).hexdigest() for exe in (server, *players)}
-        assert len(hashes) == 1, (name, hashes)
-        print(name, hashes.pop())
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    runtime = digest(server.parent / RUNTIME)
+    assert all(digest(exe.parent / RUNTIME) == runtime for exe in players)
+    assert digest(server.parent / LOGIC) == digest(server_logic)
+    assert all(digest(exe.parent / LOGIC) == digest(client_logic) for exe in players)
+    assert digest(client_logic) != digest(server_logic), "Expected distinct client and server modules"
+    print(RUNTIME, runtime, "client", digest(client_logic), "server", digest(server_logic))
     return server, players
 
 
@@ -134,12 +148,12 @@ def check_interrupted_join(players):
         deadline = time.monotonic() + 8
         while not select.select([sink], [], [], .05)[0]:
             if waiting.child.poll() is not None or time.monotonic() >= deadline:
-                raise AssertionError(("Client failed to start its link without a scene", waiting.lines[-20:]))
+                raise AssertionError(("Client failed to start its link before assignment", waiting.lines[-20:]))
         assert sink.recvfrom(65535)[0]
         waiting.child.stdin.write(b"stop\n")
         waiting.child.stdin.flush()
         waiting.finish()
-        for prefix in ("GS_CLIENT_CONNECTED ", "GS_CLIENT_SYNC_PROGRESS ", "INITIAL ", "VIEW ", "RULE ", "PhysicsBackend="):
+        for prefix in ("GS_CLIENT_CONNECTED ", "GS_CLIENT_SYNC_PROGRESS ", "INITIAL ", "LOCAL ", "RULE ", "PhysicsBackend="):
             waiting.check(prefix, [])
     print("PASS interrupted join without opening the startup scene or executing game logic")
 
@@ -158,7 +172,7 @@ def launch_client(stack, players, index, port, instance, host, *, options=(), pl
         creationflags=NO_WINDOW), f"client{index}")
 
 
-def start_client(stack, players, index, initial, port, instance, host=LOOPBACK):
+def start_client(stack, players, index, port, instance, host=LOOPBACK):
     proc = launch_client(stack, players, index, port, instance, host)
     connected = f"GS_CLIENT_CONNECTED {index} {instance}"
     proc.expect(connected)
@@ -171,7 +185,7 @@ def start_client(stack, players, index, initial, port, instance, host=LOOPBACK):
         assert line == prefix + str(sequence) and sequence > previous, progress
         assert proc.lines.index(line) < proc.lines.index(connected), proc.lines
         previous = sequence
-    proc.expect(f"INITIAL {initial} 1")
+    proc.expect("INITIAL LOCAL")
     return proc
 
 
@@ -242,14 +256,14 @@ def direct_connection(server, players):
             print("PASS unreachable game endpoint", next(line for line in rejected.lines if line.startswith(prefix)))
         srv = start_server(port)
         receive(controller, "ready", 1, lease=40)
-        client = start_client(stack, players, 1, 100, port, "inst-1", destination)
-        client.expect("VIEW 100 -1 0")
+        client = start_client(stack, players, 1, port, "inst-1", destination)
+        client.expect("CLIENT_FIXED_HZ 60")
         assert receive(controller, "heartbeat", 2, "stop")["players"] == 1
         srv.finish()
         client.finish(1)
         assert any(f"Game UDP {destination}:{port}:" in line for line in client.lines), client.lines
         assert not select.select([trap, tcp, local_tcp], [], [], 0)[0], "Unexpected connection to loopback or TCP"
-        print("PASS direct reliable UDP attachment, snapshot, server disconnect and no fallback", destination, port)
+        print("PASS direct reliable UDP admission, local startup, server disconnect and no fallback", destination, port)
 
 
 class LossyRoute:
@@ -323,64 +337,22 @@ class LossyRoute:
                 heapq.heappush(pending, (due + .003, order, direction, target, data))
 
 
-def check_views(client, stages):
-    """Require every committed view in order, including the complete first view."""
-    views = [line.removeprefix("VIEW ") for line in client.lines if line.startswith("VIEW ")]
-    assert views[:1] == stages[:1], (client.name, "initial VIEW", stages, views)
-    cursor = 1
-    for previous, target in zip(stages, stages[1:]):
-        # A live page can end between the root and its descendants. Health
-        # and owner-visible Gold belong to one root projection and never split.
-        old_vitals, old_tree = previous.rsplit(" ", 1)
-        vitals, tree = target.rsplit(" ", 1)
-        if old_vitals != vitals and old_tree != tree and cursor < len(views):
-            if views[cursor] in (f"{vitals} {old_tree}", f"{old_vitals} {tree}"):
-                cursor += 1
-        assert views[cursor:cursor + 1] == [target], (client.name, "VIEW", target, cursor, views)
-        cursor += 1
-    assert cursor == len(views), (client.name, "unexpected VIEW", stages, views)
-
-
 def check_updates(a, b, step, *, late_join):
-    a_views = ["100 -1 0", "90 17 1"]
-    b_views = ["90 -1 1"] if late_join else ["100 -1 0", "90 -1 1"]
-
-    def verify():
-        for client, stages in ((a, a_views), (b, b_views)):
-            client.expect("VIEW " + stages[-1])
-            check_views(client, stages)
-
-    verify()
-    step(2, "80 17 2")
-    a_views.append("80 17 2")
-    b_views.append("80 -1 2")
-    verify()
-    step(3, "80 17 2")  # All three attempted changes rejected.
-    verify()
-    step(4, "80 25 2")
-    a_views.append("80 -1 3")
-    b_views.append("80 25 3")
-    verify()
-    step(5, "70 25 2")
-    a_views.append("70 -1 1")
-    b_views.append("70 -1 1")
-    verify()
-    step(6, "60 25 2")  # Pure attribute delta without any object tree edit.
-    a_views.append("60 -1 1")
-    b_views.append("60 -1 1")
-    verify()
+    for number in range(2, 7):
+        step(number)
+        for client in (a, b):
+            client.expect(f"LOCAL {number}")
     for client in (a, b):
         client.child.stdin.write(b"stop\n")
         client.child.stdin.flush()
         client.finish()
         client.check("RULE ", [])
-        client.check("STALE ", [])
+        client.check_log("[Game:43] client-ready")
+        client.check("INITIAL ", ["LOCAL"])
+        first = 2 if late_join and client is b else 1
+        client.check("LOCAL ", [str(n) for n in range(first, 7)])
         connected = next(i for i, line in enumerate(client.lines) if line.startswith("GS_CLIENT_CONNECTED "))
         assert not any(line.startswith("GS_CLIENT_SYNC_PROGRESS ") for line in client.lines[connected:])
-    a.check("INITIAL ", ["100 1"])
-    b.check("INITIAL ", ["90 1" if late_join else "100 1"])
-    check_views(a, a_views)
-    check_views(b, b_views)
 
 
 @contextmanager
@@ -434,7 +406,7 @@ def simulation_rates(server, players):
         with local_server(server) as (stack, srv, port, count):
             srv.expect("SimulationHz=30")
             srv.expect("SERVER_FIXED_HZ 30")
-            good = start_client(stack, players, 1, 100, port, "inst-1")
+            good = start_client(stack, players, 1, port, "inst-1")
             good.check("SimulationHz=", ["30"])
             good.expect("CLIENT_FIXED_HZ 30")
             count(1)
@@ -442,7 +414,7 @@ def simulation_rates(server, players):
             wrong.finish(1)
             assert any("SIMULATION_HZ_MISMATCH" in line for line in wrong.lines), wrong.lines
             for prefix in ("SimulationHz=", "PhysicsBackend=", "GS_CLIENT_SYNC_PROGRESS ",
-                           "GS_CLIENT_CONNECTED ", "INITIAL ", "VIEW ", "CLIENT_FIXED_HZ "):
+                           "GS_CLIENT_CONNECTED ", "INITIAL ", "LOCAL ", "CLIENT_FIXED_HZ "):
                 wrong.check(prefix, [])
             count(1)
             assert good.child.poll() is None, good.lines
@@ -481,7 +453,7 @@ def physics_backends(root, server, players):
             # A rejected hello never reaches resource installation or the
             # ApplyProjectSettings call that activates and reports physics.
             for prefix in ("PhysicsBackend=", "GS_CLIENT_SYNC_PROGRESS ", "GS_CLIENT_CONNECTED ",
-                           "INITIAL ", "VIEW ", "RULE ", "STALE "):
+                           "INITIAL ", "LOCAL ", "RULE "):
                 wrong.check(prefix, [])
             assert any("PHYSICS_BACKEND_MISMATCH" in line for line in wrong.lines), wrong.lines
             count(0)
@@ -490,7 +462,7 @@ def physics_backends(root, server, players):
                 client = launch_client(stack, players, seat, port, "inst-1", LOOPBACK, options=client_args)
                 clients.append(client)
                 client.expect(f"GS_CLIENT_CONNECTED {seat} inst-1")
-                client.expect("INITIAL 100 1")
+                client.expect("INITIAL LOCAL")
                 client.check("PhysicsBackend=", [backend])
             count(2)
             for client in clients:
@@ -515,41 +487,44 @@ def run(root, args, logic):
         # loopback and the two clients dial distinct, concrete destinations.
         with local_server(server, bind="0.0.0.0") as (stack, srv, port, count):
             for seat, target in enumerate((LOOPBACK, "127.0.0.2"), 1):
-                client = start_client(stack, players, seat, 100, port, "inst-1", target)
-                client.expect("VIEW 100 -1 0")
+                client = start_client(stack, players, seat, port, "inst-1", target)
+                client.expect("CLIENT_FIXED_HZ 60")
             count(2)
             print("PASS wildcard game listener, concrete destinations and two admitted clients")
     host = server.parent
     with local_server(server) as (stack, srv, port, count):
-        srv.expect("RULE 0 100 0 0")
+        srv.expect("RULE 0")
         srv.expect("SERVER_FIXED_HZ 60")
 
-        def step(number, values):
+        def step(number):
             (host / "rule-step.txt").write_text(str(number), encoding="ascii")
-            srv.expect(f"RULE {number} {values}")
+            srv.expect(f"RULE {number}")
 
         route = LossyRoute(stack, (LOOPBACK, port))
         # Lose the first upstream datagram, then one in each direction after
-        # admission. The same world updates and exactly-once assertions apply.
+        # admission. The same barriers and exactly-once assertions apply.
         route.drop["up"].set()
-        a = start_client(stack, players, 1, 100, route.port, "inst-1")
+        a = start_client(stack, players, 1, route.port, "inst-1")
         a.expect("CLIENT_FIXED_HZ 60")
         assert route.dropped["up"] == 1
         for gate in route.drop.values():
             gate.set()
-        a.expect("VIEW 100 -1 0")
-        step(1, "90 17 1")
-        a.expect("VIEW 90 17 1")
-        b = start_client(stack, players, 2, 90, port, "inst-1")
-        b.expect("VIEW 90 -1 1")
+        for gate in route.duplicate.values():
+            gate.set()
+        step(1)
+        a.expect("LOCAL 1")
+        b = start_client(stack, players, 2, port, "inst-1")
+        b.expect("CLIENT_FIXED_HZ 60")
         assert len({p.child.pid for p in (srv, a, b)}) == 3
         count(2)
         check_updates(a, b, step, late_join=True)
         assert route.dropped == {"up": 2, "down": 1}, route.dropped
-        print("PASS reliable UDP through packet loss", route.sent, route.dropped)
-    srv.check("VIEW ", [])
+        assert route.duplicated == {"up": 1, "down": 1}, route.duplicated
+        print("PASS reliable UDP through loss and duplicates", route.sent, route.dropped, route.duplicated)
+    srv.check("LOCAL ", [])
+    srv.check_log("[Game:44] server-ready")
     srv.check("INITIAL ", [])
-    print("PASS real server and two Players, late join, owner changes, rollback, subtree and Health deltas")
+    print("PASS real server and two Players, late join, local scenes, target modules and byte barriers")
 
 
 def remove_test_tree(work):
@@ -575,7 +550,7 @@ if __name__ == "__main__":
         parser.add_argument("--" + arg, type=Path, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--compiler", type=Path)
-    source.add_argument("--logic", type=Path)
+    source.add_argument("--logic", type=Path, nargs=2, metavar=("CLIENT", "SERVER"))
     arguments = parser.parse_args()
     work = Path(tempfile.mkdtemp(prefix="gp-")).absolute()
     try:

@@ -3,11 +3,30 @@
 #include "RuntimeBuiltinResources.h"
 #include "PreparedProjectSettings.h"
 #include "ValueBinary.h"
+#include <cstdlib>
 #include <iostream>
 #include <set>
 
 namespace GPlayer {
 namespace {
+std::filesystem::path PackageFilePath(std::filesystem::path path) {
+#if defined(_WIN32)
+    // The artifact name alone may push a short package root past MAX_PATH.
+    // Normalize ordinary paths before entering the verbatim namespace. Never
+    // resolve links here: the reader must inspect the original file itself.
+    if (path.native().size() >= _MAX_PATH && path.is_absolute()) {
+        path.make_preferred();
+        const auto& name = path.native();
+        if (name.starts_with(LR"(\\?\)") || name.starts_with(LR"(\\.\)")) return path;
+        const auto normalized = path.lexically_normal();
+        const auto& absolute = normalized.native();
+        if (absolute.starts_with(LR"(\\)")) return LR"(\\?\UNC\)" + absolute.substr(2);
+        if (absolute.size() >= 3 && absolute[1] == L':') return LR"(\\?\)" + absolute;
+    }
+#endif
+    return path;
+}
+
 std::string DisplayPath(const std::filesystem::path& path) {
 #if defined(_WIN32)
     const auto utf8 = path.u8string();
@@ -38,7 +57,7 @@ bool ReadTextFile(const std::filesystem::path& path, std::string& text, std::str
 
 bool Package::Open(const std::filesystem::path& directory, std::string& error) {
     std::string text;
-    if (!ReadTextFile(directory / "Player.json", text, error)) return false;
+    if (!ReadTextFile(PackageFilePath(directory / "Player.json"), text, error)) return false;
     Json::Value manifest;
     if (!ProjectSettingsFormat::Parse(text, manifest, error)) return false;
     if (!manifest.isObject() || manifest["Version"] != 1 || !manifest["Scenes"].isArray() ||
@@ -144,7 +163,7 @@ std::shared_ptr<Package::ReadSession> Package::BeginJoin() {
 
 bool Package::ReadSession::Contains(const GRuntime::ResourceReference& ref) const {
     // Builtin meshes never enter Planned. Recognize the same valid primitives
-    // as PrepareReadPlan before the host queues a task and pauses reception.
+    // as PrepareReadPlan before the host queues a task.
     return GRuntime::GetBuiltinMeshName(ref) ||
         Planned.contains({PreparedResources::CanonicalGuid(ref.Guid), ref.LocalID});
 }
@@ -169,13 +188,13 @@ bool Package::ReadSession::PrepareReadPlan(std::span<const GRuntime::ResourceRef
         const auto& key = *queue[i];
         const auto found = Source->Artifacts.find(key);
         const auto filename = PreparedResources::ArtifactFilename(key.first, key.second);
-        if (found == Source->Artifacts.end() || found->second.Type == eAssetType::Scene) {
+        if (found == Source->Artifacts.end()) {
             error = "Missing or invalid local resource in Player.json: " + filename;
             return false;
         }
         const auto& entry = found->second;
         plan.Entries.push_back({{key.first, key.second}, entry.Type, PreparedResources::CurrentDataVersion(entry.Type),
-            entry.Size, Source->Directory / "Artifact" / filename, entry.Descriptor});
+            entry.Size, PackageFilePath(Source->Directory / "Artifact" / filename), entry.Descriptor});
         for (const auto& edge : entry.Dependencies) schedule(edge);
     }
     return true;
@@ -204,6 +223,7 @@ bool Package::InstallResidentResources(const ReadSession& session, PreparedResou
 void Package::CancelJoin(const ReadSession& session) noexcept {
     if (_Joining.get() != &session) return;
     _Joining.reset();
+    _ResidentOnly = true;
     _Resident.clear();
     ++_Revision;
 }
@@ -211,8 +231,7 @@ void Package::CancelJoin(const ReadSession& session) noexcept {
 bool Package::LocateArtifact(const GRuntime::ResourceReference& reference, eAssetType type,
     Artifact& artifact, std::string& error) {
     const Key key{PreparedResources::CanonicalGuid(reference.Guid), reference.LocalID};
-    if (_ResidentOnly) {
-        const auto found = _Resident.find(key);
+    if (const auto found = _Resident.find(key); _ResidentOnly || found != _Resident.end()) {
         if (found == _Resident.end() || found->second.Type != type) {
             error = "Packaged resource not resident or wrong type: " + PreparedResources::ArtifactFilename(key.first, key.second);
             return false;
@@ -226,7 +245,8 @@ bool Package::LocateArtifact(const GRuntime::ResourceReference& reference, eAsse
         error = "Packaged resource is missing or has the wrong type: " + reference.Guid + "_" + std::to_string(reference.LocalID);
         return false;
     }
-    const auto path = _Catalog->Directory / "Artifact" / PreparedResources::ArtifactFilename(found->first.first, found->first.second);
+    const auto path = PackageFilePath(_Catalog->Directory / "Artifact" /
+        PreparedResources::ArtifactFilename(found->first.first, found->first.second));
     std::error_code statusError;
     if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, statusError))) {
         error = "Packaged artifact is missing or is not a regular file: " + DisplayPath(path);
@@ -244,7 +264,7 @@ bool Package::IsMissing(const GRuntime::ResourceReference& reference) {
 
 bool Package::ReadProjectSettings(GRuntime::RuntimeProjectSettings& out, std::string& error,
                                   std::optional<GRuntime::PhysicsBackend> backend) const {
-    const auto path = _Catalog->Directory / "ProjectSettings.json";
+    const auto path = PackageFilePath(_Catalog->Directory / "ProjectSettings.json");
     std::string text;
     GRuntime::RuntimeProjectSettings settings;
     // Always validate the packaged document first. An override only affects
@@ -300,7 +320,11 @@ bool Package::LoadFirstScene(GRuntime::IGRuntime& runtime,
     }
     SceneDocument::PreparedScene prepared;
     SceneDocument::ObjectIDs identities;
-    return SceneDocument::Prepare(std::move(envelope["Data"]), prepared, error) &&
-        SceneDocument::Instantiate(prepared, runtime, scene, identities, error);
+    if (!SceneDocument::Prepare(std::move(envelope["Data"]), prepared, error) ||
+        !SceneDocument::Instantiate(prepared, runtime, scene, identities, error)) return false;
+    // Gameplay can now request local prefabs outside the startup dependency
+    // closure. Resident identities still use their original immutable bytes.
+    _ResidentOnly = false;
+    return true;
 }
 }

@@ -43,8 +43,8 @@ public:
         std::shared_ptr<const Catalog> Source;
         std::set<Key> Planned;
     };
-    // Owner thread only. While joining, disk access is exclusive to the task
-    // pipeline. Unknown or unprepared requests fail without a file fallback.
+    // Owner thread only. Until LoadFirstScene succeeds, only the task pipeline
+    // reads artifacts from disk. Cancellation revokes all access for this join.
     std::shared_ptr<ReadSession> BeginJoin();
     bool InstallResidentResources(const ReadSession&, PreparedResources::ResidentResources&&, std::string& error);
     void CancelJoin(const ReadSession&) noexcept;

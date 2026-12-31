@@ -25,7 +25,7 @@ bool CheckPipe(void* library, std::string_view tail, bool valid) {
     launch.Transport = "udp";
     bool stop = false;
     std::string error;
-    if (!client.Resolve(library, launch, error) || !client.UsesReplication() ||
+    if (!client.Resolve(library, launch, error) || !client.UsesFramework() ||
         !client.PollStop(stop, error) || stop ||
         write(ends[1], "st", 2) != 2 || !client.PollStop(stop, error) || stop) {
         std::cerr << "Failed to initialize client or buffer partial command: " << error << '\n';
@@ -47,13 +47,13 @@ int main(int argc, char** argv) {
         // A plain Linux dlsym on the wrapper would find a valid script table
         // in the dependency. Exercise the same lookup as both real hosts.
         const bool own = ReadPackagedGameLogic(dependency) &&
-                         ResolveMultiplayerDriver(dependency) == MultiplayerDriver::Framework;
+                         ResolveMultiplayerDriver(dependency, GameLogicTarget::Client) == MultiplayerDriver::Framework;
 #if defined(__linux__)
         const auto script = GRuntime::ScriptModuleEntryName;
         const bool visible = ::dlsym(wrapper, script) == ::dlsym(dependency, script);
 #endif
         const bool inheritedScript = ReadPackagedGameLogic(wrapper) != nullptr;
-        const bool inheritedDriver = ResolveMultiplayerDriver(wrapper) != MultiplayerDriver::Project;
+        const bool inheritedDriver = ResolveMultiplayerDriver(wrapper, GameLogicTarget::Client) != MultiplayerDriver::VersionMismatch;
         dlclose(dependency);
         dlclose(wrapper);
 #if defined(__linux__)

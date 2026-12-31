@@ -2,6 +2,7 @@
 #include "GRuntimeExport.h"
 #include "PreparedProjectSettings.h"
 #include "PlayerFixture.h"
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -28,6 +29,73 @@ struct TemporaryPackage {
 
 using PlayerFixture::Write;
 using PlayerFixture::WriteStartupScene;
+
+#if defined(_WIN32)
+int CheckPackagePaths(TemporaryPackage& fixture, bool link) {
+    const auto root = fixture.Directory;
+    // Stage and clean up the whole tree through an extended path, independently
+    // of the unprefixed absolute path handed to the package reader.
+    const auto& name = root.native();
+    if (!name.starts_with(LR"(\\?\)"))
+        fixture.Directory = name.starts_with(LR"(\\)") ? LR"(\\?\UNC\)" + name.substr(2) : LR"(\\?\)" + name;
+    const auto file = fs::directory_iterator(fixture.Directory / "Artifact")->path().filename();
+    const auto relative = fs::path("Artifact") / file;
+    GRuntime::RuntimeProjectSettings settings;
+    settings.Tags.push_back({1, "Player"});
+    settings.NextTagID = 2;
+    GPlayer::Package package;
+    std::unique_ptr<GRuntime::IGRuntime> runtime(Export(RUNTIME_LIBRARY_DIRECTORY));
+    Check(runtime != nullptr, "Cannot load the matching Runtime SDK");
+    runtime->SetResourceProvider(&package);
+    std::string error;
+    for (const unsigned length : {259, 260, 265, 271, 286, 350}) {
+        if (link && length != 350) continue;
+        auto suffix = fs::path(L"场景") / std::to_wstring(length);
+        auto size = (root / suffix / relative).native().size();
+        while (size + 1 < length) {
+            const auto extra = length - size > 128 ? 64 : length - size - 1;
+            suffix /= std::wstring(extra, L'x');
+            size += extra + 1;
+        }
+        const auto directory = root / suffix;
+        const auto staging = fixture.Directory / suffix;
+        Check(fs::create_directories(staging), "Cannot create long package path");
+        WriteStartupScene(staging, true);
+        Write(staging / "ProjectSettings.json", PreparedResources::JsonText(ProjectSettingsFormat::EncodeDocument(settings)));
+        std::cout << "Artifact path length " << (directory / relative).native().size() << '\n';
+        Check(package.Open(directory, error) && package.LoadProjectSettings(*runtime, error), error);
+        GRuntime::IScene* scene = nullptr;
+        Check(package.LoadFirstScene(*runtime, scene, error) && scene && scene->GetMainCamera(), error);
+        const auto session = package.BeginJoin();
+        PreparedResources::ReadPlan plan;
+        PreparedResources::ResidentResources batch;
+        Check(session->PrepareReadPlan(std::array{package.FirstSceneReference()}, plan, {}, error) &&
+            PreparedResources::ReadPrepared(plan, batch, {}, {}, error) && batch.size() == 1, error);
+        Check(package.Open(staging, error), error);
+        Check(package.Open(directory.generic_wstring() + L"/./Artifact/..", error), error);
+        Check(package.ReadProjectSettings(settings, error), error);
+        const auto artifact = staging / relative;
+        const auto target = staging / "original.gsasset";
+        fs::rename(artifact, target);
+        if (link) {
+            std::error_code ec;
+            fs::create_symlink(target, artifact, ec);
+            if (ec.value() == 1314) { // ERROR_PRIVILEGE_NOT_HELD
+                std::cout << "Creating a symbolic link requires developer mode or a symlink privilege\n";
+                return 77;
+            }
+            Check(!ec && fs::is_regular_file(artifact) && fs::is_symlink(artifact), "Cannot create test file link");
+        }
+        Check(package.Open(directory, error), error);
+        Check(!package.LoadFirstScene(*runtime, scene, error) &&
+            error.find("not a regular file") != error.npos && error.find(file.string()) != error.npos,
+            "Missing or linked scene must report its artifact");
+        Check(!PreparedResources::ReadPrepared(plan, batch, {}, {}, error) && batch.empty(),
+            "Join accepted a missing or linked artifact");
+    }
+    return 0;
+}
+#endif
 
 void CheckSimulationRate(GPlayer::Package& package, const fs::path& path) {
     GRuntime::RuntimeProjectSettings settings, loaded;
@@ -142,6 +210,10 @@ int main(int argc, char** argv) {
     try {
         TemporaryPackage fixture;
         WriteStartupScene(fixture.Directory);
+#if defined(_WIN32)
+        if (argc == 2 && std::string_view(argv[1]) == "--package-paths") return CheckPackagePaths(fixture, false);
+        if (argc == 2 && std::string_view(argv[1]) == "--package-symlink") return CheckPackagePaths(fixture, true);
+#endif
         if (argc == 2 && std::string_view(argv[1]) == "--prefab-paths") {
             CheckPrefabIndex(fixture.Directory);
             return 0;

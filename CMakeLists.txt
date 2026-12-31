@@ -12,18 +12,11 @@ if(GAMESPROUT_SERVER_ONLY AND (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR GRUNTIM
     message(FATAL_ERROR "GAMESPROUT_SERVER_ONLY requires Linux with a shared Runtime")
 endif()
 
+if(NOT TARGET GFramework::Services)
+    add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../GameSproutFramework" GameSproutFramework)
+endif()
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR GAMESPROUT_SERVER_ONLY)
-    include("${CMAKE_CURRENT_LIST_DIR}/HostApi.cmake")
-    if(NOT TARGET GameSproutFramework::Replication)
-        add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../GameSproutFramework" GameSproutFramework)
-    endif()
-    if(NOT TARGET Foundation::StandaloneNet)
-        include("${CMAKE_CURRENT_LIST_DIR}/../Foundation/StandaloneNet/StandaloneNet.cmake")
-    endif()
-    add_library(GPlayerReplication STATIC Replication/LocalReplication.h Replication/LocalReplication.cpp
-        Replication/ReliableUdpLink.cpp)
-    target_link_libraries(GPlayerReplication PUBLIC GameSproutHost::Api
-        PRIVATE Foundation::StandaloneNet GameSproutFramework::Replication)
+    include("${CMAKE_CURRENT_LIST_DIR}/Transport.cmake")
 endif()
 
 if(NOT GAMESPROUT_SERVER_ONLY)
@@ -37,7 +30,7 @@ if(NOT GAMESPROUT_SERVER_ONLY)
     elseif(NOT TARGET ${player_sdl})
         find_package(SDL3 3.2 CONFIG REQUIRED)
     endif()
-    set(player_sources PlayerMain.cpp PlayerPackage.cpp PlayerPackage.h PlayerInput.cpp PlayerInput.h
+    set(player_sources PlayerLog.h PlayerMain.cpp PlayerPackage.cpp PlayerPackage.h PlayerInput.cpp PlayerInput.h
         FramePacing.cpp FramePacing.h
         PlatformInput/SdlInputDevices.cpp PlatformInput/SdlInputDevices.h)
     if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "OHOS")
@@ -53,13 +46,13 @@ if(NOT GAMESPROUT_SERVER_ONLY)
         add_executable(GPlayer MACOSX_BUNDLE ${player_sources})
     endif()
     target_link_libraries(GPlayer PRIVATE ObjectDocument::ObjectDocument
-        PreparedResources::PreparedResources GRuntime::GRuntimeApi ${player_sdl})
-    if(TARGET GPlayerReplication)
+        PreparedResources::PreparedResources GRuntime::GRuntimeApi GFramework::Services ${player_sdl})
+    if(TARGET GameSproutHostTransport)
         if(NOT TARGET Foundation::StandaloneTask)
             include("${CMAKE_CURRENT_LIST_DIR}/../Foundation/StandaloneTask/StandaloneTask.cmake")
         endif()
         target_compile_definitions(GPlayer PRIVATE GPLAYER_LOCAL_MULTIPLAYER=1)
-        target_link_libraries(GPlayer PRIVATE GameSproutHost::Api GPlayerReplication Foundation::StandaloneTask)
+        target_link_libraries(GPlayer PRIVATE GameSproutHost::Api GameSproutHostTransport Foundation::StandaloneTask)
         add_library(GameSproutMultiplayerHud STATIC
             Client/MultiplayerHud.h Client/MultiplayerHud.cpp
             Client/MultiplayerHudName.h Client/MultiplayerHudName.cpp)
@@ -113,13 +106,13 @@ if(NOT GAMESPROUT_SERVER_ONLY)
     endif()
 endif()
 
-if(TARGET GPlayerReplication AND NOT GRUNTIME_STATIC)
+if(TARGET GameSproutHostTransport AND NOT GRUNTIME_STATIC)
     add_executable(GameSproutServer Server/ServerMain.cpp Server/HostingControl.cpp Server/HostingControl.h
-        PackagedGameLogic.h PlayerPackage.cpp PlayerPackage.h)
+        PackagedGameLogic.h PlayerPackage.cpp PlayerPackage.h PlayerLog.h)
     target_include_directories(GameSproutServer PRIVATE .)
     target_link_libraries(GameSproutServer PRIVATE ObjectDocument::ObjectDocument
-        PreparedResources::PreparedResources GameSproutHost::Api GPlayerReplication
-        GameSproutFramework::Framework)
+        PreparedResources::PreparedResources GameSproutHost::Api GameSproutHostTransport
+        GFramework::Services)
     if(WIN32)
         target_link_libraries(GameSproutServer PRIVATE winhttp)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")

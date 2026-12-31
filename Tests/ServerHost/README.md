@@ -1,14 +1,14 @@
 # 游戏服务器宿主契约与回环联调
 
-服务器项目可以在同一份 GameLogic 动态库中同时提供两个入口。[脚本入口](../../../GRuntime/Api/RuntimeScriptApi.h)发布脚本和游戏模块目录，当前脚本 ABI 为 23，Runtime ABI 为 13。Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)单独采用 ABI 1。普通项目无须导出服务器入口。使用同版本的 C++20 SDK、目标架构和运行库构建 Player 与 GameLogic。
+自定义服务器项目必须在服务端 GameLogic 中提供本端 Host，可以同时提供客户端入口。[脚本入口](../../../GRuntime/Api/RuntimeScriptApi.h)发布脚本和游戏模块目录，当前脚本 ABI 为 23，Runtime ABI 为 13。Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)单独采用 ABI 1。普通项目无须导出服务器入口。使用同版本的 C++20 SDK、目标架构和运行库构建 Player 与 GameLogic。
 
-服务器根据版本 4 的项目设置[选择物理后端](../Hosting/README.md#启动时选择物理后端)，可在 `--hosted` 后追加一次 `--physics-backend Jolt` 或 `--physics-backend PhysX`。自定义 Host 仍由项目确定入场规则，内置复制的 `GS.REPL.7` 握手仅用于内置复制连接。服务器每步推进 `1 / SimulationHz` 秒。自定义 Host 可通过 `GetProjectSettings().SimulationHz` 读取本端频率，并由项目协议核对客户端频率。
+服务器根据版本 4 的项目设置[选择物理后端](../Hosting/README.md#启动时选择物理后端)，可在 `--hosted` 后追加一次 `--physics-backend Jolt` 或 `--physics-backend PhysX`。自定义 Host 仍由项目确定入场规则，内置连接的 `GS.REPL.9` 握手仅用于内置连接。服务器每步推进 `1 / SimulationHz` 秒。自定义 Host 可通过 `GetProjectSettings().SimulationHz` 读取本端频率，并由项目协议核对客户端频率。
 
 宿主类型位于 `GameSproutHost` 命名空间。服务器代码包含 `<GameSproutHost/ServerHostApi.h>`，世界接口仍使用 `GRuntime::IGRuntime`。CMake 项目引入 [HostApi.cmake](../../HostApi.cmake) 后链接 `GameSproutHost::Api`，即可同时使用这两个公开接口。只消费 Runtime 的项目无需引入宿主 SDK。
 
 ## 项目和宿主如何配合
 
-1. Player 校验启动信息，加载 GameLogic 并登记脚本和游戏模块。按 `ServerHostEntryName` 查找 `GetGameSproutServerHost`，用 `fGetServerHost` 调用。若服务器构建缺少入口、函数表为空、版本不符或任一回调缺失，应拒绝启动，不调用项目回调。函数表必须保持到动态库卸载。
+1. Player 校验启动信息，加载 GameLogic 并登记脚本和游戏模块。按 `ServerHostEntryName` 查找 `GetGameSproutServerHost`，用 `fGetServerHost` 调用。若只提供客户端入口、函数表为空、版本不符或任一回调缺失，应拒绝启动，不调用项目回调。函数表必须保持到动态库卸载。
 2. 在场景加载并成功执行 `BeginExecution` 后，用空的 `void* state` 和全新的 `ServerHostStatus` 调用 `Start(runtime, launch, state, status)`。一进入 Start 就必须安排一次 Stop，覆盖分配前失败、部分初始化、取消、租约终止和正常退出。状态内存始终由项目分配和释放。
 3. 项目根据 `ListenHost`、主机字节序的非零 `Port` 和 `Transport` 精确绑定所分配的 TCP 或 UDP 端点，绑定失败时报告 `bind`，不能回退到任意空闲端口。启动值还包括实例、分配、模板、构建、启动 ID、代次、宿主协议号和业务键值对。`Context` 最多 16 个获准的业务键，值为 1 至 256 字节的 UTF-8 字符串。凭据、控制地址和完整启动报文留在 Player。
 4. 主循环每次用新状态调用 `Tick(runtime, state, phase, status)`。宿主负责控制面上报、截止时间、租约与授权。业务初始化较慢时应让出主循环，在后续 Tick 继续推进。人数为当前连接数，不能用人数为零推断已完成排空。
@@ -50,7 +50,7 @@ $work = Join-Path $env:TEMP ("GS-ServerHost-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $work | Out-Null
 Push-Location $work
 try {
-    cl.exe /nologo /std:c++20 /utf-8 /EHsc /O2 /MD /I"$player/Api" /I"$rt/Api" /LD "$source/ServerHost.cpp" "$source/EmptyGameLogic.cpp" /Fe:GameLogic.dll
+    cl.exe /nologo /DTEST_SERVER_TARGET /std:c++20 /utf-8 /EHsc /O2 /MD /I"$player/Api" /I"$rt/Api" /LD "$source/ServerHost.cpp" "$source/EmptyGameLogic.cpp" /Fe:GameLogic.dll
     if ($LASTEXITCODE) { throw "独立 DLL 构建失败" }
     dumpbin /exports GameLogic.dll | Select-String 'GetGameSprout'
 } finally { Pop-Location }
@@ -59,9 +59,9 @@ try {
 独立路径用 [EmptyGameLogic.cpp](EmptyGameLogic.cpp) 提供零脚本、零模块目录。[ServerHost.cpp](ServerHost.cpp) 只导出服务器入口，并为 MSVC 自动链接 `ws2_32.lib`。走[项目脚本工具](../../../Module/ScriptCompiler/Tools/README.md)时只将 `ServerHost.cpp` 导入测试工程的 Assets，保留工具生成的源文件身份与工程程序集身份。不要导入 `EmptyGameLogic.cpp`，脚本工具会生成同名入口。
 
 ```powershell
-& ./Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project"
+& ./Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project" --target server
 if ($LASTEXITCODE) { throw "项目 DLL 构建失败" }
-$projectDll = "$project/Library/ScriptBuild/Build/Output/GameLogic.dll"
+$projectDll = "$project/Library/ScriptBuildServer/Build/Output/GameLogic.dll"
 ```
 
 ## 运行测试

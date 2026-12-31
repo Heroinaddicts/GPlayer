@@ -2,7 +2,6 @@
 
 #include "GRuntimeApi.h"
 #include <SDL3/SDL.h>
-#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -16,7 +15,7 @@ public:
     PlayerInput(const PlayerInput&) = delete;
     PlayerInput& operator=(const PlayerInput&) = delete;
     void SetWindow(SDL_Window* window);
-    void EnableMultiplayerEscape(std::function<void()> cancel) { _CancelInput = std::move(cancel); }
+    void EnableMultiplayerEscape() { _MultiplayerEscape = true; }
     // Esc suspends gameplay input without sending a visible foreground window
     // through the background frame policy.
     bool WindowFocused(const GRuntime::IGRuntime& runtime) const {
@@ -43,7 +42,7 @@ private:
     SDL_WindowID _WindowId = 0;
     std::map<SDL_PenID, PenAxes> _PenAxes;
     std::optional<PendingWarp> _Warp;
-    std::function<void()> _CancelInput;
+    bool _MultiplayerEscape = false;
     Release _Release = Release::None;
     std::optional<std::pair<SDL_MouseID, Uint8>> _ResumeButton;
     std::optional<std::string> _OldClickThrough;

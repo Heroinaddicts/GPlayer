@@ -12,9 +12,9 @@
 #include <utility>
 
 namespace {
-using Link = GPlayer::ReliableUdpLink;
-using Event = GPlayer::ReliableUdpEvent;
-using Type = GPlayer::ReliableUdpEventType;
+using Link = GFramework::Transport::ReliableUdpLink;
+using Event = GFramework::Transport::ReliableUdpEvent;
+using Type = GFramework::Transport::ReliableUdpEventType;
 using Bytes = std::vector<std::uint8_t>;
 using namespace std::chrono_literals;
 

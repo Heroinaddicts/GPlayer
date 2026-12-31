@@ -131,8 +131,8 @@ def invalid_packages(server, port):
                 assert "Opened headless world" not in output, output
         library = root / LOGIC
         library.unlink()
-        for code in ("GAME_LOGIC_LOAD_FAILED", "SERVER_HOST_ABI"):
-            if code == "SERVER_HOST_ABI":
+        for code in ("GAME_LOGIC_LOAD_FAILED", "FRAMEWORK_VERSION_MISMATCH"):
+            if code == "FRAMEWORK_VERSION_MISMATCH":
                 shutil.copyfile(root / (RUNTIME if LINUX else SDL), library)  # Valid library without the project ABI
             child = launch(server, port, exe=root / Path(EXE).name)
             try:

@@ -1,10 +1,10 @@
 # 本机多人游戏联调
 
-将本目录的 [Multiplayer.cpp](Multiplayer.cpp) 单独导入测试工程的 Assets。服务器和客户端共用一份 GameLogic 源码。由[项目脚本工具](../../../Module/ScriptCompiler/Tools/README.md)生成脚本目录入口，避免同时导入[单人夹具](../ServerHost/README.md)的 `ServerHost.cpp` 或 `EmptyGameLogic.cpp`。示例仅用于 Windows 和 macOS 本机回环联调，未实现身份认证。MSVC 自动链接 `ws2_32.lib`，macOS 使用系统 UDP 套接字。
+将本目录的 [Multiplayer.cpp](Multiplayer.cpp) 单独导入测试工程的 Assets。服务器和客户端共用源码，按目标端分别生成动态库。由[项目脚本工具](../../../Module/ScriptCompiler/Tools/README.md)生成脚本目录入口，避免同时导入[单人夹具](../ServerHost/README.md)的 `ServerHost.cpp` 或 `EmptyGameLogic.cpp`。示例仅用于 Windows 和 macOS 本机回环联调，未实现身份认证。MSVC 自动链接 `ws2_32.lib`，macOS 使用系统 UDP 套接字。
 
 ## 启动与状态
 
-使用 Runtime ABI 13、脚本 ABI 23 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置复制的 `GS.REPL.7` 握手。自定义协议可从 `GetProjectSettings().SimulationHz` 读取本端模拟频率，由项目自行在准入时核对两端频率。
+使用 Runtime ABI 13、脚本 ABI 23 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置连接的 `GS.REPL.9` 握手。自定义协议可从 `GetProjectSettings().SimulationHz` 读取本端模拟频率，由项目自行在准入时核对两端频率。
 
 Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)使用 ABI 1，[客户端入口](../../Api/GameSproutHost/ClientHostApi.h)使用 ABI 2。两者都在 `GameSproutHost` 命名空间中。包含 `<GameSproutHost/ServerHostApi.h>` 和 `<GameSproutHost/ClientHostApi.h>`，用同一版 SDK 重建 GameLogic 和 Player。独立 CMake 项目可引入 [HostApi.cmake](../../HostApi.cmake) 并链接 `GameSproutHost::Api`。
 
@@ -32,7 +32,7 @@ Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)使用 ABI 
 
 客户端每次成功发送入场、重试或心跳时，携带从 1 递增的无符号 64 位十进制序号。客户端用单调时钟记录发送时间，收到 `joined` 后用同一序号的发送时间计算 RTT。该值包含应用处理和轮询等待。延迟送达的确认仍按它自己的发送时刻计算。未发送过、格式错误、已确认或比最近确认更旧的序号，以及发送后已满 5 秒的应答，都不会生成样本或续期。
 
-自定义客户端可在 `Connected` 回调中把新测得的毫秒值写入 `ClientHostStatus::RoundTripMilliseconds`。只接受有限非负值。没有新样本时使用默认值 `-1.0`，由 Player 维护显示时间。调试窗口在首个样本到达前和连续 3 秒无新样本时显示延时未知。示例复用已有的入场和心跳应答，无需额外探测。多人脚本使用框架内置复制时无需实现这套 UDP 协议。
+自定义客户端可在 `Connected` 回调中把新测得的毫秒值写入 `ClientHostStatus::RoundTripMilliseconds`。只接受有限非负值。没有新样本时使用默认值 `-1.0`，由 Player 维护显示时间。调试窗口在首个样本到达前和连续 3 秒无新样本时显示延时未知。示例复用已有的入场和心跳应答，无需额外探测。多人脚本使用 Framework 内置连接时无需实现这套 UDP 协议。
 
 ## 后台复测
 
@@ -58,9 +58,11 @@ ctest --test-dir "$work/tests" -C Release -R '^Player\.HostContract\.' --no-test
 另用只导入该示例、无脚本类型及游戏模块的测试工程复测，先将 `$project` 设为该工程绝对路径。项目和源文件需要有效的工程程序集身份及脚本元数据。
 
 ```powershell
-& ./Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project"
-if ($LASTEXITCODE) { throw "GameLogic 构建失败" }
-& "$work/tests/Multiplayer/Release/PlayerMultiplayerChecks.exe" $sdk "$project/Library/ScriptBuild/Build/Output/GameLogic.dll"
+foreach ($target in 'client', 'server') {
+    & ./Bin/Windows_arm64/Tools/GameSproutScriptBuild.exe "--ProjectRoot=$project" --target $target
+    if ($LASTEXITCODE) { throw "$target GameLogic 构建失败" }
+}
+& "$work/tests/Multiplayer/Release/PlayerMultiplayerChecks.exe" $sdk "$project/Library/ScriptBuild/Build/Output/GameLogic.dll" "$project/Library/ScriptBuildServer/Build/Output/GameLogic.dll"
 if ($LASTEXITCODE) { throw "多人联调失败" }
 ```
 

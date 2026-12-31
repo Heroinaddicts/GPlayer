@@ -1,6 +1,7 @@
 """Black-box Player tests using the actual Runtime, Server and multiplayer sample library."""
 from contextlib import ExitStack
 import http.server
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,7 @@ import tempfile
 import threading
 import time
 
-from package_layout import DEFAULT_PHYSICS_BACKEND, LOGIC, NO_WINDOW, stage
+from package_layout import DEFAULT_PHYSICS_BACKEND, LOGIC, MAC, NO_WINDOW, stage
 
 from check_hosting import Handler, LOOPBACK, finish, launch_server, receive
 
@@ -27,7 +28,7 @@ def command_line(player):
                                 capture_output=True, timeout=5, creationflags=NO_WINDOW)
         assert result.returncode == code and expected in result.stdout + result.stderr, (options, result)
         assert b"GS_CLIENT_CONNECTED " not in result.stdout
-        if code and expected != b"GetGameSproutClientHost":
+        if code:
             assert b"Loaded GameLogic" not in result.stdout, "malformed arguments reached project code"
 
     run([], 0, b"Opened startup scene")
@@ -51,7 +52,7 @@ def command_line(player):
             run([timing], 0, b"Opened startup scene")
             trace, = prefix.parent.glob(f"{prefix.name}-*-Player.csv")
             assert trace.read_text().count("player/frame,") == 3
-    run(args(1), 1, b"GetGameSproutClientHost")  # ordinary project with no client entry
+    run(args(1), 1, b"Multiplayer requires a client GameLogic module")
     valid = args(1)
     direct = "--direct-ipv4=192.0.2.90"
     tcp = [*valid[:3], "--transport=tcp", *valid[4:]]
@@ -79,23 +80,25 @@ def clean(process):
             stream.close()
 
 
-def check_scripts(lines, *allowed):
+def check_scripts(lines, *allowed, end_failed=False):
     probes = [line for line in lines if line.startswith(b"PROBE ")]
     phases = [b"construct", b"initialize", b"release"]
     assert len(probes) == len(allowed) * len(phases), lines
     for target in allowed:
         prefix = b"PROBE " + target + b" "
         assert [line.removeprefix(prefix) for line in probes if line.startswith(prefix)] == phases, lines
+        if not end_failed:
+            assert b"SERVICES " + target + b" release" in lines, lines
     print("PASS script lifecycle", *[name.decode() for name in allowed])
 
 
-def check_standalone_and_server(player, server):
-    # Both run headless. The standalone process must run both scripts, and
-    # the dedicated server must never construct the client instance.
+def check_offline_and_server(player, server):
+    # Offline and online clients both execute Client + Common.
     game = subprocess.run([player, "--headless", "--frames=3"], input=b"", capture_output=True, timeout=8,
                           creationflags=NO_WINDOW)
     assert game.returncode == 0, game
-    check_scripts(game.stdout.splitlines(), b"Server", b"Client")
+    check_scripts(game.stdout.splitlines(), b"Client", b"Common")
+    assert b"[Game:37] host-init" in game.stderr and b"[Game:38] host-pump" in game.stderr, game
     with http.server.HTTPServer((LOOPBACK, 0), Handler) as controller:
         controller.timeout = 10
         process = launch_server(controller, 18103, server, "b102")
@@ -103,7 +106,8 @@ def check_standalone_and_server(player, server):
             assert receive(controller, "failed", 1, "stop")["code"] == "DOMAIN_PROBE_DONE"
         finally:
             output = finish(process, 1)
-        check_scripts(output.encode().splitlines(), b"Server")
+        check_scripts(output.encode().splitlines(), b"Server", b"Common")
+        assert "[Game:37] host-init" in output, output
 
 
 class Client:
@@ -207,17 +211,37 @@ def exercise(server, player):
         print("PASS seat reuse, server loss detected by project and client exited")
 
 
-def main(server, player, logic, fixture):
+def main(server, player, logic, server_logic, fixture, server_fixture):
     with tempfile.TemporaryDirectory(prefix="gs-players-") as temp:
         host = Path(temp) / "server"
         client = Path(temp) / "client"
         shutil.copytree(server.parent, host)
         executable = stage(client, player, host / LOGIC, game=host / "Game")
         client = executable.parent
+        # The installed server image must never initialize in a client process.
+        for options in ([], args(1)):
+            wrong = subprocess.run([executable, "--headless", "--frames=1", *options], input=b"",
+                                   capture_output=True, timeout=8, creationflags=NO_WINDOW)
+            assert wrong.returncode == 1 and b"target mismatch" in wrong.stderr, wrong
+            assert b"Loaded GameLogic" not in wrong.stdout, wrong
+        manifest = (client.parent / "Resources" if MAC else client) / "Game/Player.json"
+        original = manifest.read_bytes()
+        manifest.write_text(json.dumps(dict(json.loads(original), GameLogic=False)), encoding="utf-8")
+        (client / LOGIC).unlink()
         command_line(executable)
+        manifest.write_bytes(original)
         shutil.copy2(fixture, client / LOGIC)
         shutil.copy2(fixture, host / LOGIC)
-        check_standalone_and_server(executable, host / server.name)
+        with http.server.HTTPServer((LOOPBACK, 0), Handler) as controller:
+            controller.timeout = 10
+            wrong = launch_server(controller, 18103, host / server.name, "b102")
+            try:
+                assert receive(controller, "failed", 1, "stop")["code"] == "FRAMEWORK_TARGET_MISMATCH"
+            finally:
+                output = finish(wrong, 1)
+            assert "Loaded GameLogic" not in output and "PROBE " not in output, output
+        shutil.copy2(server_fixture, host / LOGIC)
+        check_offline_and_server(executable, host / server.name)
         with ExitStack() as stack:
             for index, start_failed, end_failed in ((1, False, False), (2, True, False),
                                                     (3, False, True), (4, True, True)):
@@ -227,11 +251,11 @@ def main(server, player, logic, fixture):
                 assert game.lines.count(b"STOP_BEFORE_END") == 1 and b"INVALID_STOP" not in game.lines, game.lines
                 errors = [line for line in game.lines if b"Cannot stop gameplay" in line]
                 assert len(errors) == int(end_failed), game.lines
-                check_scripts(game.lines, b"Client")
+                check_scripts(game.lines, b"Client", b"Common", end_failed=end_failed)
                 assert game.lines.index(b"STOP_BEFORE_END") < game.lines.index(b"PROBE Client release"), game.lines
         print("PASS SDL close and failed Start call Stop once, preserve EndExecution failures and release scripts")
-        for folder in (host, client):
-            shutil.copy2(logic, folder / LOGIC)
+        shutil.copy2(logic, client / LOGIC)
+        shutil.copy2(server_logic, host / LOGIC)
         exercise(host / server.name, executable)
 
 

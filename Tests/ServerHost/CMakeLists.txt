@@ -13,6 +13,7 @@ else()
 endif()
 add_library(PlayerServerHostFixture ${fixture_type} ServerHost.cpp EmptyGameLogic.cpp)
 target_link_libraries(PlayerServerHostFixture PRIVATE GameSproutHost::Api)
+target_compile_definitions(PlayerServerHostFixture PRIVATE TEST_SERVER_TARGET)
 if(WIN32)
     target_link_libraries(PlayerServerHostFixture PRIVATE ws2_32)
 endif()
@@ -29,7 +30,7 @@ endif()
 # Exercise the packaged loader without requiring a running Runtime or a socket.
 add_library(PlayerWrongScriptAbi ${fixture_type} EmptyGameLogic.cpp)
 target_link_libraries(PlayerWrongScriptAbi PRIVATE GameSproutHost::Api)
-target_compile_definitions(PlayerWrongScriptAbi PRIVATE GPLAYER_TEST_WRONG_SCRIPT_ABI=1)
+target_compile_definitions(PlayerWrongScriptAbi PRIVATE TEST_SERVER_TARGET GPLAYER_TEST_WRONG_SCRIPT_ABI=1)
 set_target_properties(PlayerWrongScriptAbi PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/InvalidFixture/$<CONFIG>"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/InvalidFixture/$<CONFIG>"

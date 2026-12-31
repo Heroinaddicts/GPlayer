@@ -34,9 +34,10 @@ void Until(const char* error, F poll, Clock::duration timeout = 3s) {
 
 struct World {
     std::unique_ptr<IGRuntime> Runtime;
-    explicit World(const char* sdk) : Runtime(Export(sdk)) {
+    explicit World(const char* sdk, ScriptExecutionDomain role = ScriptExecutionDomain::Client) : Runtime(Export(sdk)) {
         std::string error;
         Check(Runtime != nullptr, "Cannot load Runtime");
+        Check(Runtime->SetScriptExecutionDomain(role, error), error);
         if (!Runtime->ReplaceGameLogicTypes({}, {}, {}, error))
             throw std::runtime_error("Cannot register GameLogic: " + error);
         if (!Runtime->CreateScene("Local") || !Runtime->BeginExecution(error))
@@ -200,7 +201,7 @@ void ExerciseRoundTrip(World& world, const ClientHostAPI& game) {
 
 void Exercise(const char* sdk, const ServerHostAPI& host, const ClientHostAPI& game) {
     const auto port = Peer{}.Bind();
-    World serverWorld(sdk), world1(sdk), world2(sdk), extra(sdk);
+    World serverWorld(sdk, ScriptExecutionDomain::Server), world1(sdk), world2(sdk), extra(sdk);
     ExerciseRoundTrip(extra, game);
     {
         Client invalid(extra, game, port, 0);
@@ -340,15 +341,23 @@ void Exercise(const char* sdk, const ServerHostAPI& host, const ClientHostAPI& g
     }
 }
 
-void Test(Library library, const char* sdk) {
+void CheckModule(Library library, unsigned target) {
+    using Query = unsigned (*)() noexcept;
+    const auto role = reinterpret_cast<Query>(Symbol(library, "GetGameSproutFrameworkTarget"));
+    Check(role && role() == target, "Wrong multiplayer module target");
     const auto scripts = reinterpret_cast<fGetScriptModule>(Symbol(library, ScriptModuleEntryName));
-    const auto server = reinterpret_cast<fGetServerHost>(Symbol(library, ServerHostEntryName));
-    const auto client = reinterpret_cast<fGetClientHost>(Symbol(library, ClientHostEntryName));
     const auto* module = scripts ? scripts() : nullptr;
-    const auto* host = server ? server() : nullptr;
-    const auto* game = client ? client() : nullptr;
     Check(module && module->Version == ScriptModuleABIVersion && !module->Count && !module->ModuleCount,
           "Invalid fixture script catalog");
+}
+
+void Test(Library clientLibrary, Library serverLibrary, const char* sdk) {
+    CheckModule(clientLibrary, 2);
+    CheckModule(serverLibrary, 1);
+    const auto server = reinterpret_cast<fGetServerHost>(Symbol(serverLibrary, ServerHostEntryName));
+    const auto client = reinterpret_cast<fGetClientHost>(Symbol(clientLibrary, ClientHostEntryName));
+    const auto* host = server ? server() : nullptr;
+    const auto* game = client ? client() : nullptr;
     Check(host && host->Version == ServerHostABIVersion && host->Start && host->Tick && host->Stop, "Server ABI");
     Check(game && game->Version == ClientHostABIVersion && game->Start && game->Tick && game->Stop, "Client ABI");
     Exercise(sdk, *host, *game);
@@ -356,22 +365,25 @@ void Test(Library library, const char* sdk) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
+    if (argc != 4) return 2;
 #if defined(_WIN32)
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 2;
 #endif
     int code = 0;
-    Library library = nullptr;
+    Library library = nullptr, serverLibrary = nullptr;
     try {
         const auto path = std::filesystem::absolute(std::filesystem::path(reinterpret_cast<const char8_t*>(argv[2])));
         library = Load(path);
         Check(library != nullptr, "Cannot load multiplayer fixture library");
-        Test(library, argv[1]);
+        serverLibrary = Load(std::filesystem::absolute(std::filesystem::path(reinterpret_cast<const char8_t*>(argv[3]))));
+        Check(serverLibrary != nullptr, "Cannot load server fixture library");
+        Test(library, serverLibrary, argv[1]);
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         code = 1;
     }
+    if (serverLibrary && !Unload(serverLibrary)) code = 1;
     if (library && !Unload(library)) code = 1;
 #if defined(_WIN32)
     WSACleanup();

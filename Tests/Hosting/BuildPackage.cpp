@@ -4,21 +4,7 @@
 #include <string_view>
 
 namespace {
-Json::Value Script(Json::UInt64 fileID, Json::UInt64 instanceID, const char* guid) {
-    Json::Value script(Json::objectValue);
-    script["ID"] = fileID;
-    script["Type"] = "GRuntime.ScriptComponent";
-    script["InstanceID"] = instanceID;
-    script["ScriptTypeID"] = guid;
-    script["Source"]["Guid"] = guid;
-    script["Source"]["LocalID"] = Json::UInt64(1);
-    script["Enabled"] = true;
-    script["Fields"] = Json::Value(Json::objectValue);
-    return script;
-}
-
-// A dependency shared by the first and last object pages. The startup
-// scene is removed from each replicated client's package by the driver.
+// Local scene instances share one prepared mesh.
 Json::Value MeshRef() {
     Json::Value ref;
     ref["Guid"] = "a9dccaec0efe4b41876aacd10835c2a8";
@@ -56,14 +42,12 @@ void WriteMesh(const std::filesystem::path& directory, Json::Value& manifest) {
 
 void WriteReplicationScene(const std::filesystem::path& directory, bool withMesh) {
     constexpr auto sceneGuid = "abc12345678901234567890123456789";
-    constexpr auto rulesGuid = "100112233445566778899aabbccddeef";
-    constexpr auto displayGuid = "200112233445566778899aabbccddeef";
     auto scene = SceneDocument::CreateDefault("Replication");
     auto& camera = scene["Objects"][0];
     camera["Components"][0]["ID"] = Json::UInt64(2);
     camera["Components"][1]["ID"] = Json::UInt64(3);
 
-    // Keep the local camera separate from the replicated scene root.
+    // Project modules find the local test root by name. No script is attached.
     Json::Value hero(Json::objectValue);
     hero["Name"] = "Hero";
     hero["ID"] = Json::UInt64(10);
@@ -74,11 +58,9 @@ void WriteReplicationScene(const std::filesystem::path& directory, bool withMesh
     transform["ID"] = Json::UInt64(11);
     transform["Position"][2] = 0.0;
     hero["Components"].append(transform);
-    hero["Components"].append(Script(12, 1, rulesGuid));
-    hero["Components"].append(Script(13, 2, displayGuid));
     scene["Objects"].append(hero);
 
-    // The server removes this authored child before the first snapshot.
+    // The server removes this authored child during its local initialization.
     Json::Value startupOnly(Json::objectValue);
     startupOnly["Name"] = "StartupOnly";
     startupOnly["ID"] = Json::UInt64(14);
@@ -89,15 +71,13 @@ void WriteReplicationScene(const std::filesystem::path& directory, bool withMesh
     childTransform["ID"] = Json::UInt64(15);
     startupOnly["Components"].append(childTransform);
     scene["Objects"].append(startupOnly);
-    // Cross multiple initial batches. The first player update must already
-    // see the last child, even on a delayed or lossy route.
     Json::UInt64 next = 16;
-    for (unsigned i = 0; i < 129; ++i) {
+    for (unsigned i = 0; i < 2; ++i) {
         auto child = startupOnly;
-        child["Name"] = "BatchChild" + std::to_string(i);
+        child["Name"] = "MeshChild" + std::to_string(i);
         child["ID"] = next++;
         child["Components"][0]["ID"] = next++;
-        if (withMesh && (i == 0 || i == 128)) {
+        if (withMesh) {
             Json::Value mesh;
             mesh["ID"] = next++;
             mesh["Type"] = "GRuntime.Mesh";

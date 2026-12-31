@@ -1,5 +1,4 @@
 #include "LocalMultiplayer.h"
-#include "../Replication/GameLogicSymbol.h"
 #if !defined(_WIN32)
 #include <cerrno>
 #include <poll.h>
@@ -39,13 +38,13 @@ bool LocalClientOptions::Parse(std::string_view argument, std::string& error) {
     if (equal != std::string_view::npos) {
         const auto key = argument.substr(0, equal);
         const auto value = argument.substr(equal + 1);
-        if (key == "--host" && Launch.Host.empty() && IsGameIPv4(value)) Launch.Host = value;
+        if (key == "--host" && Launch.Host.empty() && GFramework::Transport::IsGameIPv4(value)) Launch.Host = value;
         else if (key == "--port" && !Launch.Port && Positive(value, Launch.Port)) return true;
         else if (key == "--transport" && Launch.Transport.empty() && (value == "udp" || value == "tcp"))
             Launch.Transport = value;
         else if (key == "--instance" && Launch.InstanceID.empty() && Identifier(value)) Launch.InstanceID = value;
-        else if (key == "--player-id" && !Login.PlayerId && Admission::Number(value, Login.PlayerId)) return true;
-        else if (key == "--login-attempt" && !Login.Attempt && Admission::Number(value, Login.Attempt)) return true;
+        else if (key == "--player-id" && !Login.PlayerId && GFramework::Transport::Admission::Number(value, Login.PlayerId)) return true;
+        else if (key == "--login-attempt" && !Login.Attempt && GFramework::Transport::Admission::Number(value, Login.Attempt)) return true;
         else if (key == "--client-index" && !Launch.ClientIndex && Positive(value, Launch.ClientIndex)) return true;
         else if (key == "--server-name" && ServerName.empty() && !value.empty() &&
                  std::none_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c == 127; }))
@@ -82,13 +81,21 @@ bool LocalClientOptions::Validate(bool headless, std::string& error) const {
 
 bool LocalMultiplayer::Resolve(void* library, const GameSproutHost::ClientHostLaunch& launch, std::string& error) {
     using namespace GameSproutHost;
-    const auto driver = ResolveMultiplayerDriver(library);
+    if (!library) {
+        error = "Multiplayer requires a client GameLogic module";
+        return false;
+    }
+    const auto driver = ResolveMultiplayerDriver(library, GameLogicTarget::Client);
     if (driver == MultiplayerDriver::VersionMismatch) {
-        error = "GameLogic Framework replication version mismatch. Rebuild GameLogic with the matching Player and Server SDK.";
+        error = FrameworkVersionError;
+        return false;
+    }
+    if (driver == MultiplayerDriver::TargetMismatch) {
+        error = ClientTargetError;
         return false;
     }
     if (driver == MultiplayerDriver::Invalid) {
-        error = "Conflicting project and Framework multiplayer host exports";
+        error = "Client GameLogic exports only the server host";
         return false;
     }
     if (driver == MultiplayerDriver::Framework) {
@@ -96,7 +103,7 @@ bool LocalMultiplayer::Resolve(void* library, const GameSproutHost::ClientHostLa
             error = "Framework multiplayer requires --transport=udp";
             return false;
         }
-        _Replication = std::make_unique<LocalReplicationClient>();
+        _Transport = std::make_unique<GFramework::Transport::ClientTransport>();
     } else {
         if (launch.Host != "127.0.0.1") {
             error = "Remote game connections require Framework replication";
@@ -127,43 +134,39 @@ bool LocalMultiplayer::Resolve(void* library, const GameSproutHost::ClientHostLa
     return true;
 }
 
-bool LocalMultiplayer::Prepare(GRuntime::IGRuntime& runtime, GRuntime::IScene& scene,
+bool LocalMultiplayer::Prepare(GRuntime::IGRuntime& runtime,
     const GRuntime::ResourceReference& asset, const GameSproutHost::ClientHostLaunch& launch,
-    GRuntime::PhysicsBackend backend, std::uint32_t simulationHz, Admission::Login login,
-    IJoinResources* resources, std::string& error) {
-    if (!_Replication) return true;
+    GRuntime::PhysicsBackend backend, std::uint32_t simulationHz, GFramework::Transport::Admission::Login login,
+    GFramework::Transport::IJoinResources* resources, std::string& error) {
+    if (!_Transport) return true;
     _ReplacementLine = "GS_CLIENT_REPLACED " + std::to_string(launch.ClientIndex) + " " +
-                       std::string(launch.InstanceID) + " " + Admission::Format(login);
-    return _Replication->Start(runtime, scene, asset, launch, backend, simulationHz, login, resources, error);
+                       std::string(launch.InstanceID) + " " + GFramework::Transport::Admission::Format(login);
+    return _Transport->Start(runtime, asset, launch, backend, simulationHz, login, resources, error);
 }
 
 std::uint64_t LocalMultiplayer::JoinProgress() const noexcept {
-    return _Replication ? _Replication->JoinProgress() : 0;
+    return _Transport ? _Transport->JoinProgress() : 0;
 }
 
 bool LocalMultiplayer::NeedsExecution() const noexcept {
-    return _Replication && _Replication->NeedsExecution();
+    return _Transport && _Transport->NeedsExecution();
+}
+
+bool LocalMultiplayer::BeginClient(std::string& error) {
+    return _Transport && _Transport->BeginClient(error);
 }
 
 bool LocalMultiplayer::ExecutionStarted(std::string& error) {
-    if (_Replication) return _Replication->ExecutionStarted(error);
+    if (_Transport) return _Transport->ExecutionStarted(error);
     error = "Deferred execution requires Framework replication";
     return false;
-}
-
-bool LocalMultiplayer::HasControl() const noexcept {
-    return _Connected && _Replication && _Replication->HasControl();
-}
-
-double LocalMultiplayer::ClientPredictionRate() {
-    return _Replication ? _Replication->ClientPredictionRate() : 1.0;
 }
 
 bool LocalMultiplayer::Start(GRuntime::IGRuntime& runtime,
     const GameSproutHost::ClientHostLaunch& launch, std::string& error) {
     const auto identity = std::to_string(launch.ClientIndex) + " " + std::string(launch.InstanceID);
     _ConnectedLine = "GS_CLIENT_CONNECTED " + identity;
-    if (_Replication) {
+    if (_Transport) {
         _ProgressPrefix = "GS_CLIENT_SYNC_PROGRESS " + identity + " ";
         return true;
     }
@@ -173,19 +176,15 @@ bool LocalMultiplayer::Start(GRuntime::IGRuntime& runtime,
     return Apply(status, error);
 }
 
-void LocalMultiplayer::CancelInput() {
-    if (_Replication) _Replication->CancelInput();
-}
-
 void LocalMultiplayer::EnableLatencyMeasurement(bool enabled) {
     _MeasureLatency = enabled;
-    if (_Replication) _Replication->EnableLatencyMeasurement(enabled);
+    if (_Transport) _Transport->EnableLatencyMeasurement(enabled);
     if (!enabled) _ProjectRtt.reset();
 }
 
 std::optional<double> LocalMultiplayer::RoundTripMilliseconds() const {
     if (!_Connected || !_MeasureLatency) return std::nullopt;
-    if (_Replication) return _Replication->RoundTripMilliseconds();
+    if (_Transport) return _Transport->RoundTripMilliseconds();
     if (!_ProjectRtt || std::chrono::steady_clock::now() - _ProjectSampleTime >= std::chrono::seconds(3))
         return std::nullopt;
     return _ProjectRtt;
@@ -193,15 +192,15 @@ std::optional<double> LocalMultiplayer::RoundTripMilliseconds() const {
 
 bool LocalMultiplayer::Receive(std::string& error) {
     GameSproutHost::ClientHostStatus status;
-    const auto before = _Replication->JoinProgress();
-    if (!_Replication->Receive(status, error)) return false;
-    if (_Replication->CheckingReplacement()) return true;
-    if (_Replication->Replaced()) {
+    const auto before = _Transport->JoinProgress();
+    if (!_Transport->Receive(status, error)) return false;
+    if (_Transport->CheckingReplacement()) return true;
+    if (_Transport->Replaced()) {
         if (std::cout << _ReplacementLine << std::endl) return true;
         error = "Cannot notify multiplayer launcher of replacement";
         return false;
     }
-    const auto progress = _Replication->JoinProgress();
+    const auto progress = _Transport->JoinProgress();
     if (progress != before && status.State == GameSproutHost::ClientHostState::Connecting) {
         const auto now = std::chrono::steady_clock::now();
         if (progress == 1 || now >= _NextProgress) {
@@ -216,7 +215,7 @@ bool LocalMultiplayer::Receive(std::string& error) {
 }
 
 bool LocalMultiplayer::Send(std::string& error) {
-    return _Replication->Send(error);
+    return _Transport->Send(error);
 }
 
 bool LocalMultiplayer::TickProject(GRuntime::IGRuntime& runtime, std::string& error) {
@@ -229,7 +228,7 @@ bool LocalMultiplayer::Apply(const GameSproutHost::ClientHostStatus& status, std
     using State = GameSproutHost::ClientHostState;
     if (status.State == State::Connecting && !_Connected) return true;
     if (status.State == State::Connected) {
-        if (_MeasureLatency && !_Replication && std::isfinite(status.RoundTripMilliseconds) &&
+        if (_MeasureLatency && !_Transport && std::isfinite(status.RoundTripMilliseconds) &&
             status.RoundTripMilliseconds >= 0) {
             _ProjectRtt = status.RoundTripMilliseconds;
             _ProjectSampleTime = std::chrono::steady_clock::now();
@@ -302,7 +301,7 @@ void LocalMultiplayer::Stop(GRuntime::IGRuntime* runtime) {
     _Connected = false;
     _MeasureLatency = false;
     _ProjectRtt.reset();
-    _Replication.reset();
+    _Transport.reset();
     if (!_Started) return;
     _Started = false;
     _Api->Stop(runtime, _State);

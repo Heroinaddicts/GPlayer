@@ -104,15 +104,10 @@ GRuntime::PresentationMode ChoosePresentation(GRuntime::IPresentationControl* co
     return control->GetPresentationMode();
 }
 
-FixedStepAccumulator::Frame FixedStepAccumulator::Advance(double elapsed, double predictionRate) {
+FixedStepAccumulator::Frame FixedStepAccumulator::Advance(double elapsed) {
     elapsed = std::clamp(elapsed, 0.0, 0.1);
-    if (!(predictionRate > 0 && predictionRate <= 1)) predictionRate = 1;
-    // Only new fixed-step time follows the server. The frame delta, step
-    // duration and any partial step already earned keep their original units.
-    _Remainder += elapsed * predictionRate;
-    // A fractional rate can leave a complete step a few ulps short.
-    const double tolerance = predictionRate < 1 ? std::numeric_limits<double>::epsilon() : 0.0;
-    const auto steps = static_cast<unsigned>(std::min(_MaxSteps, (_Remainder + tolerance) / StepSeconds));
+    _Remainder += elapsed;
+    const auto steps = static_cast<unsigned>(std::min(_MaxSteps, _Remainder / StepSeconds));
     _Remainder = std::max(0.0, _Remainder - steps * StepSeconds);
     return {static_cast<float>(elapsed), steps, static_cast<float>(std::clamp(_Remainder / StepSeconds, 0.0, 1.0))};
 }
@@ -300,14 +295,14 @@ std::chrono::nanoseconds FrameSmoother::Finish(Time draw, Time end, std::uint32_
 }
 
 std::chrono::nanoseconds FrameSmoother::AdvanceWake(FrameSchedule& schedule, Time sample, float interpolation,
-    double predictionRate, Time end) {
-    const bool wasUnitRate = _UnitRate;
-    _UnitRate = predictionRate == 1.0 && interpolation >= 0 && interpolation <= 1 &&
+    Time end) {
+    const bool hadValidSample = _ValidSample;
+    _ValidSample = interpolation >= 0 && interpolation <= 1 &&
         _Fps == schedule._Fps &&
         _Start <= sample && sample <= _Ready && _Ready <= end;
     if (!_PhasePending) return Ns::zero();
     _PhasePending = false;
-    if (!wasUnitRate || !_UnitRate || schedule.Deadline() != _Deadline) return Ns::zero();
+    if (!hadValidSample || !_ValidSample || schedule.Deadline() != _Deadline) return Ns::zero();
     const auto shift = schedule.AdvanceWake(sample, interpolation, end);
     if (_TimedSubmission && shift > Ns::zero()) _SubmissionSamples = 0;
     _Deadline = schedule.Deadline();

@@ -1,4 +1,5 @@
-// Standalone DLL only. A real project gets this entry from GameSproutScriptBuild.
+// A project gets these exports from GameSproutScriptBuild.
+#include "../GameLogicTarget.h"
 #include <GameSproutHost/ServerHostApi.h>
 
 extern "C" GAMESPROUT_SERVER_HOST_EXPORT

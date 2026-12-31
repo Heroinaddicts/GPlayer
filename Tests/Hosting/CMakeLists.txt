@@ -66,20 +66,7 @@ if(GAMESPROUT_TEST_REPLICATION_COMPILER)
         "${CMAKE_CURRENT_SOURCE_DIR}/check_replication.py"
         --server "$<TARGET_FILE:GameSproutServer>" --player "$<TARGET_FILE:GPlayer>"
         --fixture "$<TARGET_FILE:ServerFixture>" --compiler "${GAMESPROUT_TEST_REPLICATION_COMPILER}")
-    add_test(NAME Player.LocalRequests COMMAND "${Python3_EXECUTABLE}" -B -u
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_requests.py"
-        --server "$<TARGET_FILE:GameSproutServer>" --player "$<TARGET_FILE:GPlayer>"
-        --fixture "$<TARGET_FILE:ServerFixture>" --compiler "${GAMESPROUT_TEST_REPLICATION_COMPILER}")
-    add_test(NAME Player.ReliableTimeline COMMAND "${Python3_EXECUTABLE}" -B -u
-        "${CMAKE_CURRENT_SOURCE_DIR}/check_timeline.py"
-        --server "$<TARGET_FILE:GameSproutServer>" --player "$<TARGET_FILE:GPlayer>"
-        --fixture "$<TARGET_FILE:ServerFixture>" --compiler "${GAMESPROUT_TEST_REPLICATION_COMPILER}")
-    set_tests_properties(Player.FrameworkReplication Player.LocalRequests Player.ReliableTimeline PROPERTIES TIMEOUT 240)
-    add_test(NAME Player.StandaloneRequests COMMAND "${Python3_EXECUTABLE}" -B -u
-        "${CMAKE_CURRENT_SOURCE_DIR}/StandaloneRequests/check_standalone.py"
-        --player "$<TARGET_FILE:GPlayer>" --fixture "$<TARGET_FILE:ServerFixture>"
-        --compiler "${GAMESPROUT_TEST_REPLICATION_COMPILER}")
-    set_tests_properties(Player.StandaloneRequests PROPERTIES TIMEOUT 240)
+    set_tests_properties(Player.FrameworkReplication PROPERTIES TIMEOUT 240)
     if(GAMESPROUT_TEST_HOSTING_SOURCE)
         set(hosting_check "${Python3_EXECUTABLE}" -B -u
             "${CMAKE_CURRENT_SOURCE_DIR}/check_replication_hosting.py"
@@ -88,13 +75,16 @@ if(GAMESPROUT_TEST_REPLICATION_COMPILER)
             --hosting "${GAMESPROUT_TEST_HOSTING_SOURCE}" --bundle "${GAMESPROUT_TEST_HOSTING_BUNDLE}"
             --digest "${GAMESPROUT_TEST_HOSTING_BUNDLE}/package-digest.exe")
         add_test(NAME Player.HostingReplication COMMAND ${hosting_check})
-        add_test(NAME Player.HostingRequests COMMAND ${hosting_check} --requests)
-        set_tests_properties(Player.HostingReplication Player.HostingRequests PROPERTIES TIMEOUT 360 RUN_SERIAL TRUE)
+        set_tests_properties(Player.HostingReplication PROPERTIES TIMEOUT 360 RUN_SERIAL TRUE)
     endif()
 endif()
 
-set(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC "" CACHE FILEPATH "Library built from the shared Multiplayer.cpp sample")
-if(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC)
+set(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC "" CACHE FILEPATH "Client library built from the Multiplayer.cpp sample")
+set(GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC "" CACHE FILEPATH "Server library built from the Multiplayer.cpp sample")
+if(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC OR GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC)
+    if(NOT EXISTS "${GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC}" OR IS_DIRECTORY "${GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC}")
+        message(FATAL_ERROR "Set GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC to the multiplayer sample server library")
+    endif()
     if(NOT EXISTS "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}" OR IS_DIRECTORY "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}")
         message(FATAL_ERROR "Set GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC to the multiplayer sample GameLogic library")
     endif()
@@ -104,10 +94,14 @@ if(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC)
         set(client_fixture_type MODULE)
     endif()
     add_library(ClientControlFixture ${client_fixture_type} ClientControlFixture.cpp ScriptDomainFixture.cpp)
-    target_link_libraries(ClientControlFixture PRIVATE GameSproutHost::Api ${player_sdl})
-    add_dependencies(ServerHostingPackage ClientControlFixture GPlayer)
+    target_link_libraries(ClientControlFixture PRIVATE GameSproutHost::Api GameSproutFramework::Framework ${player_sdl})
+    add_library(ServerControlFixture ${client_fixture_type} ScriptDomainFixture.cpp)
+    target_compile_definitions(ServerControlFixture PRIVATE TEST_SERVER_TARGET)
+    target_link_libraries(ServerControlFixture PRIVATE GameSproutHost::Api GameSproutFramework::Framework)
+    add_dependencies(ServerHostingPackage ClientControlFixture ServerControlFixture GPlayer)
     add_test(NAME Player.Multiplayer COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/check_clients.py" "$<TARGET_FILE:GameSproutServer>"
-        "$<TARGET_FILE:GPlayer>" "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}" "$<TARGET_FILE:ClientControlFixture>")
+        "$<TARGET_FILE:GPlayer>" "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}" "${GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC}"
+        "$<TARGET_FILE:ClientControlFixture>" "$<TARGET_FILE:ServerControlFixture>")
     set_tests_properties(Player.Multiplayer PROPERTIES TIMEOUT 65)
 endif()

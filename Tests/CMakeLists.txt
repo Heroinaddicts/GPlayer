@@ -15,6 +15,11 @@ add_test(NAME Player.ProjectSettings COMMAND PlayerProjectSettingsChecks)
 add_test(NAME Player.SimulationRate COMMAND PlayerProjectSettingsChecks --simulation-rate)
 add_test(NAME Player.PrefabPaths COMMAND PlayerProjectSettingsChecks --prefab-paths)
 set_tests_properties(Player.ProjectSettings PROPERTIES TIMEOUT 30)
+if(WIN32)
+    add_test(NAME Player.PackagePaths COMMAND PlayerProjectSettingsChecks --package-paths)
+    add_test(NAME Player.PackageSymlink COMMAND PlayerProjectSettingsChecks --package-symlink)
+    set_tests_properties(Player.PackageSymlink PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 
 if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     if(NOT TARGET Foundation::StandaloneTask)
@@ -22,12 +27,12 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "L
     endif()
     add_executable(PlayerJoinResourcesChecks PlayerJoinResourcesChecks.cpp
         ../Client/JoinResources.cpp ../PlayerPackage.cpp)
-    target_include_directories(PlayerJoinResourcesChecks PRIVATE ..)
+    target_include_directories(PlayerJoinResourcesChecks PRIVATE .. ../../GameSproutFramework)
     target_link_libraries(PlayerJoinResourcesChecks PRIVATE ObjectDocument::ObjectDocument
         PreparedResources::PreparedResources GRuntime::GRuntimeApi Foundation::StandaloneTask)
     add_test(NAME Player.JoinResources.Plan COMMAND PlayerJoinResourcesChecks --plan)
     add_test(NAME Player.JoinResources.TexturePrefetch COMMAND PlayerJoinResourcesChecks --texture-prefetch)
-    foreach(scenario IN ITEMS Resident Failure Cancel)
+    foreach(scenario IN ITEMS Resident Failure Cancel Startup MissingScene)
         add_test(NAME Player.JoinResources.${scenario} COMMAND PlayerJoinResourcesChecks
             "$<TARGET_FILE_DIR:GRuntime::GRuntime>" ${scenario})
         set_tests_properties(Player.JoinResources.${scenario} PROPERTIES TIMEOUT 35)
@@ -35,6 +40,7 @@ if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "L
 endif()
 
 add_executable(PlayerPhysicsLaunchChecks PhysicsLaunchChecks.cpp)
+target_include_directories(PlayerPhysicsLaunchChecks PRIVATE ../../GameSproutFramework)
 target_link_libraries(PlayerPhysicsLaunchChecks PRIVATE GameSproutHost::Api)
 add_test(NAME Player.PhysicsLaunch COMMAND PlayerPhysicsLaunchChecks)
 

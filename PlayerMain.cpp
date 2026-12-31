@@ -1,4 +1,5 @@
 #include "PlayerInput.h"
+#include "PlayerLog.h"
 #include "PlayerPackage.h"
 #include "PhysicsLaunch.h"
 #include "FramePacing.h"
@@ -8,6 +9,8 @@
 #include "RuntimeRenderApi.h"
 #include <RuntimeSubmissionTiming.h>
 #include "PackagedGameLogic.h"
+#include "Replication/GameLogicVersion.h"
+#include <Session.h>
 #include <SDL3/SDL_platform_defines.h>
 #if !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_ANDROID) && !defined(GPLAYER_HARMONYOS)
 #define SDL_MAIN_HANDLED
@@ -49,21 +52,10 @@ using GRuntime::IScene;
 volatile std::sig_atomic_t Interrupted = 0;
 void OnSignal(int) { Interrupted = 1; }
 
-class PlayerLog final : public GRuntime::IRuntimeLogListener {
-public:
-    void OnRuntimeLog(const GRuntime::RuntimeLogRecord& record) override {
-        constexpr const char* levels[]{"Debug", "Trace", "Warning", "Error"};
-        const auto level = static_cast<unsigned>(record.Level);
-        std::cerr << (level < 4 ? levels[level] : "Log") << ' ';
-        if (!record.File.empty()) std::cerr << record.File << ':' << record.Line << ' ';
-        std::cerr << record.Message << '\n';
-    }
-};
-
 // Owns host objects in shutdown order. Runtime may invoke script Release while
 // destroying the live scene, so GameLogic stays mapped until Runtime is gone.
 struct PlayerSession {
-    PlayerLog Log;
+    GPlayer::PlayerLog Log;
     GPlayer::Package Package;
     IGRuntime* Runtime = nullptr;
     GRuntime::IRuntimeViewport* Viewport = nullptr;
@@ -77,6 +69,7 @@ struct PlayerSession {
     std::uint64_t InputViewportSceneID = 0;
     void* GameLogic = nullptr;
     std::string RenderDiagnostic;
+    std::optional<GFramework::Session> LocalClient;
     bool Executing = false;
     bool Closed = false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
@@ -117,6 +110,9 @@ struct PlayerSession {
                 std::cerr << "Cannot stop gameplay: unknown exception\n";
             }
         }
+        // Local scripts can still query world services during OnRelease.
+        // Drop their callbacks before destroying the Runtime or unloading GameLogic.
+        LocalClient.reset();
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
         Resources.reset();
 #endif
@@ -342,7 +338,7 @@ bool RenderFrame(PlayerSession& player, GRuntime::IScene* scene, bool skipBusy, 
     view.DrawScene = false;
     view.DrawUI = scene != nullptr;
     // Admission has no scene to display. A busy presentation queue must
-    // never hold up transport acknowledgements or the next assembly slice.
+    // never hold up transport acknowledgements or local loading.
     view.WaitForSurface = scene != nullptr && !skipBusy;
     view.EnableTexturePrefetch = true;
     if (auto* camera = scene ? scene->GetMainCamera() : nullptr; camera && camera->GetGameObject()->IsActiveInHierarchy() &&
@@ -423,50 +419,50 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
     player.Runtime = Export(binary.string());
 #endif
     if (!player.Runtime) { error = "Cannot load packaged GRuntime"; return false; }
-    player.Runtime->RegisterLogListener(&player.Log);
+    if (!player.Runtime->RegisterLogListener(&player.Log)) {
+        error = "Cannot attach Player log listener";
+        return false;
+    }
     // Window creation is independent of the gameplay role. The host selects
     // it before registering any modules or loading the first scene.
-    auto domain = GRuntime::ScriptExecutionDomain::Standalone;
-#if defined(GPLAYER_LOCAL_MULTIPLAYER)
-    if (options.Client.Enabled) domain = GRuntime::ScriptExecutionDomain::Client;
-#endif
-    if (!player.Runtime->SetScriptExecutionDomain(domain, error)) return false;
+    if (!player.Runtime->SetScriptExecutionDomain(GRuntime::ScriptExecutionDomain::Client, error)) return false;
     player.Runtime->SetResourceProvider(&player.Package);
     GRuntime::RuntimeProjectSettings settings;
     if (!player.Package.ReadProjectSettings(settings, error, options.Physics)) return false;
-    // Replication applies the settings only after admission preparation.
+    // The built-in client applies the settings only after admission preparation.
     // Use the validated package value before transferring their ownership.
     const auto simulationHz = settings.SimulationHz;
+    if (!player.OpenGameLogic(binary, error)) return false;
     bool awaitingAdmission = false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
     const auto backend = settings.PhysicsBackend;
-    // Resolve the driver before applying any settings. SetProjectSettings
-    // probes physics, even if no simulation step follows.
     if (options.Client.Enabled) {
-        if (!player.OpenGameLogic(binary, error) ||
-            !player.Multiplayer.Resolve(player.GameLogic, options.Client.Launch, error)) return false;
-        awaitingAdmission = player.Multiplayer.UsesReplication();
+        if (!player.Multiplayer.Resolve(player.GameLogic, options.Client.Launch, error)) return false;
+        awaitingAdmission = player.Multiplayer.UsesFramework();
+    } else
+#endif
+    if (player.GameLogic) {
+        const auto marker = GPlayer::CheckFrameworkMarker(player.GameLogic, GPlayer::GameLogicTarget::Client);
+        if (marker != GPlayer::FrameworkMarker::Current) {
+            error = marker == GPlayer::FrameworkMarker::TargetMismatch ? GPlayer::ClientTargetError : GPlayer::FrameworkVersionError;
+            return false;
+        }
     }
+#if defined(GPLAYER_LOCAL_MULTIPLAYER)
     if (awaitingAdmission) {
         player.Resources.emplace(player.Package, *player.Runtime, std::move(settings));
     } else
 #endif
     {
         if (!GPlayer::Package::ApplyProjectSettings(*player.Runtime, settings, error)) return false;
-        if (!player.GameLogic && !player.OpenGameLogic(binary, error)) return false;
+        if (!player.LocalClient.emplace().BeginClient(*player.Runtime, error)) return false;
     }
     if (player.GameLogic && !GPlayer::RegisterPackagedGameLogic(*player.Runtime, player.GameLogic, error)) return false;
 
     GRuntime::IScene* scene = nullptr;
-    if (awaitingAdmission) {
-        // Only the manifest identity participates in the handshake. The
-        // authoritative scene tree may differ from any locally authored tree.
-        scene = player.Runtime->CreateScene("Multiplayer");
-        if (!scene) { error = "Cannot create the empty replication scene"; return false; }
-        scene->SetSimulationEnabled(false);
-    } else if (!player.Package.LoadFirstScene(*player.Runtime, scene, error)) return false;
-    const auto startupSceneID = scene->GetInstanceID();
-    const auto startupSceneName = scene->GetName();
+    if (!awaitingAdmission && !player.Package.LoadFirstScene(*player.Runtime, scene, error)) return false;
+    auto startupSceneID = scene ? scene->GetInstanceID() : 0;
+    const auto startupSceneName = scene ? scene->GetName() : std::string("Multiplayer");
     if (!headless) {
         auto title = startupSceneName;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
@@ -495,7 +491,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         player.WindowInput.SetWindow(player.Window);
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
         if (options.Client.Enabled)
-            player.WindowInput.EnableMultiplayerEscape([&player] { player.Multiplayer.CancelInput(); });
+            player.WindowInput.EnableMultiplayerEscape();
 #endif
         player.InputDevices.Initialize();
         player.Runtime->SetInputOutputHandler(GRuntime::InputOutputTarget::Window, &GPlayer::PlayerInput::Output,
@@ -505,7 +501,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         RefreshInputViewport(player, scene);
     }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
-    if (options.Client.Enabled && !player.Multiplayer.Prepare(*player.Runtime, *scene,
+    if (options.Client.Enabled && !player.Multiplayer.Prepare(*player.Runtime,
         player.Package.FirstSceneReference(), options.Client.Launch, backend, simulationHz, options.Client.Login,
         player.Resources ? &*player.Resources : nullptr, error)) return false;
 #endif
@@ -585,9 +581,6 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_TERMINATING ||
                 event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) close = true;
             if (event.type == SDL_EVENT_WILL_ENTER_BACKGROUND || event.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
-#if defined(GPLAYER_LOCAL_MULTIPLAYER)
-                if (!backgrounded) player.Multiplayer.CancelInput();
-#endif
                 backgrounded = true;
             }
             if (event.type == SDL_EVENT_DID_ENTER_FOREGROUND) backgrounded = false;
@@ -603,12 +596,6 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
                 // Device discovery continues while gameplay input is disabled.
                 if (!player.InputDevices.HandleEvent(*player.Runtime, event) && inputEnabled)
                     player.WindowInput.HandleEvent(*player.Runtime, event);
-#if defined(GPLAYER_LOCAL_MULTIPLAYER)
-                // A suspended application or paused script cannot release its own input.
-                if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST || event.type == SDL_EVENT_WINDOW_MINIMIZED ||
-                    event.type == SDL_EVENT_WINDOW_HIDDEN) && event.window.windowID == SDL_GetWindowID(player.Window))
-                    player.Multiplayer.CancelInput();
-#endif
                 if (inputEnabled && (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_DID_ENTER_FOREGROUND))
                     player.InputDevices.BeginFrame(*player.Runtime);
             }
@@ -619,9 +606,6 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         if (player.Window && (visible != windowVisible || (!visible && player.Runtime->GetInputState().Focused))) {
             windowVisible = visible;
             player.WindowInput.OnVisibilityChanged(*player.Runtime, visible);
-#if defined(GPLAYER_LOCAL_MULTIPLAYER)
-            if (!visible) player.Multiplayer.CancelInput();
-#endif
         }
         const bool focused = visible && (inputEnabled ? player.WindowInput.WindowFocused(*player.Runtime) :
             (SDL_GetWindowFlags(player.Window) & SDL_WINDOW_INPUT_FOCUS) != 0);
@@ -661,7 +645,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         }
         // Apply incoming state before the scripts that sample it, outside
         // Runtime traversal. Background clients still process the game link.
-        if (player.Multiplayer.UsesReplication()) {
+        if (player.Multiplayer.UsesFramework()) {
             if (!player.Multiplayer.Receive(error)) return false;
             if (player.Multiplayer.Replaced()) return true;
             if (player.Multiplayer.CheckingReplacement()) {
@@ -672,12 +656,15 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
                 continue;
             }
             if (player.Multiplayer.NeedsExecution()) {
-                auto* assembled = FindActiveScene(player, startupSceneID);
-                if (!awaitingAdmission || player.Executing || !assembled || assembled->GetInstanceID() != startupSceneID) {
-                    error = "Invalid replication scene at execution start";
+                if (!awaitingAdmission || player.Executing || startupSceneID) {
+                    error = "Unexpected local startup scene";
                     return false;
                 }
-                if (!player.Begin(*assembled, false, error) || !player.Multiplayer.ExecutionStarted(error)) return false;
+                if (!player.Package.LoadFirstScene(*player.Runtime, scene, error)) return false;
+                startupSceneID = scene->GetInstanceID();
+                if (player.Window) BindInputScene(player, scene);
+                if (!player.Multiplayer.BeginClient(error) || !player.Begin(*scene, false, error) ||
+                    !player.Multiplayer.ExecutionStarted(error)) return false;
             }
             if (awaitingAdmission && player.Multiplayer.Connected()) {
                 awaitingAdmission = false;
@@ -693,10 +680,9 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
                     SDL_ShowCursor();
                 }
             }
-            const bool allow = player.Window && player.Multiplayer.Connected() && player.Multiplayer.HasControl();
+            const bool allow = player.Window && player.Multiplayer.Connected();
             if (allow != inputEnabled) {
                 inputEnabled = allow;
-                if (!allow) player.Multiplayer.CancelInput();
                 player.Runtime->SetInputEnabled(allow);
                 player.WindowInput.OnVisibilityChanged(*player.Runtime, allow && visible);
                 player.InputDevices.BeginFrame(*player.Runtime);
@@ -704,9 +690,8 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
         }
 #endif
         // Pump the link and present the HUD during admission. Do not simulate
-        // or expose partial trees, or replay the time spent waiting at join.
+        // or replay the time spent waiting at join.
         const bool advance = plan.Advance && !awaitingAdmission;
-        double predictionRate = 1.0;
         // Keep the real update sample for the tail. Paused, reversed and
         // clamped intervals have no usable phase for the next wake-up.
         float phaseInterpolation = -1.f;
@@ -715,12 +700,10 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             previous = Clock::now();
         } else {
             GAMESPROUT_FRAME_SCOPE(Player, "player/update");
+            if (player.LocalClient && !player.LocalClient->Pump(error)) return false;
             if (inputEnabled) player.InputDevices.BeginFrame(*player.Runtime);
             const auto now = Clock::now();
-#if defined(GPLAYER_LOCAL_MULTIPLAYER)
-            predictionRate = player.Multiplayer.ClientPredictionRate();
-#endif
-            const auto update = simulation.Advance(std::chrono::duration<double>(now - previous).count(), predictionRate);
+            const auto update = simulation.Advance(std::chrono::duration<double>(now - previous).count());
             GAMESPROUT_CSV_FRAME_COUNT(Player, "player/fixed_steps", update.Steps);
             if (smoothing && now >= previous && update.Elapsed < .1f) phaseInterpolation = update.Interpolation;
             previous = now;
@@ -729,8 +712,8 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             player.Runtime->CompleteInputFrame();
         }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
-        // Drain the frozen commands now, before rendering or swapchain waits.
-        if (player.Multiplayer.UsesReplication() && !player.Multiplayer.Send(error)) {
+        // Flush queued bytes before rendering or swapchain waits.
+        if (player.Multiplayer.UsesFramework() && !player.Multiplayer.Send(error)) {
             std::string cleanupError;
             if (advance) player.Runtime->EndFrame(cleanupError);
             return false;
@@ -738,7 +721,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
 #endif
         bool skipBusy = false;
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
-        skipBusy = plan.SkipBusySurface(player.Multiplayer.UsesReplication() &&
+        skipBusy = plan.SkipBusySurface(player.Multiplayer.UsesFramework() &&
             player.Multiplayer.Connected(), presentation);
 #endif
         Clock::time_point drawStart;
@@ -770,7 +753,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             if (!player.Runtime->EndFrame(error)) return false;
         }
 #if defined(GPLAYER_LOCAL_MULTIPLAYER)
-        if (options.Client.Enabled && !player.Multiplayer.UsesReplication() &&
+        if (options.Client.Enabled && !player.Multiplayer.UsesFramework() &&
             !player.Multiplayer.TickProject(*player.Runtime, error)) return false;
 #endif
         if (advance) ++frame;
@@ -786,7 +769,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
             if (overrun.count() > 0) {
                 GAMESPROUT_CSV_FRAME_COUNT(Player, "player/smoothing_overrun_ns", overrun.count());
             }
-            const auto shift = smoothing->AdvanceWake(schedule, previous, phaseInterpolation, predictionRate, end);
+            const auto shift = smoothing->AdvanceWake(schedule, previous, phaseInterpolation, end);
             if (shift.count() > 0) {
                 GAMESPROUT_CSV_FRAME_COUNT(Player, "player/smoothing_advance_ns", shift.count());
             }

@@ -23,9 +23,9 @@ void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
-using Link = GPlayer::ReliableUdpLink;
-using Event = GPlayer::ReliableUdpEvent;
-using Type = GPlayer::ReliableUdpEventType;
+using Link = GFramework::Transport::ReliableUdpLink;
+using Event = GFramework::Transport::ReliableUdpEvent;
+using Type = GFramework::Transport::ReliableUdpEventType;
 
 void Require(bool condition, const char* failure) {
     if (!condition) throw failure;
@@ -61,7 +61,7 @@ int main() try {
     Require(client.Send(local, bytes), "retry after allocation failure");
     Require(Next(server, client, Type::Frame).Data == bytes, "retry payload");
 
-    // A scene page arrives in a caller-owned copy. Only the borrowed form
+    // A large frame arrives in a caller-owned copy. Only the borrowed form
     // should allocate a second payload, even when the link must fragment it.
     const std::vector<std::uint8_t> page(128 * 1024, 17);
     const std::vector<std::uint8_t> nextPage(page.size(), 19);

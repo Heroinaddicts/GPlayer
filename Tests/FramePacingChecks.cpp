@@ -215,41 +215,27 @@ void Presentation() {
     Check(ChoosePresentation(nullptr, false, error) == PresentationMode::VSync, "Missing optional extension");
 }
 
-void PredictionSteps() {
+void FixedSteps() {
     constexpr double step = FixedStepAccumulator(60).StepSeconds;
     static_assert(step == 1.0 / 60.0);
-    FixedStepAccumulator clock{60};
-    // Same five seconds of wall time, irrespective of the presentation rate.
     for (int fps : {60, 20, 120}) {
-        clock.Reset();
-        for (int hz : {60, 50, 40, 60}) {
-            unsigned steps = 0;
-            for (int i = 0; i < 5 * fps; ++i) {
-                const auto frame = clock.Advance(1.0 / fps, hz / 60.0);
-                Check(frame.Elapsed == static_cast<float>(1.0 / fps), "Prediction scaled the frame delta");
-                Check(frame.Steps <= 6 && frame.Interpolation >= 0 && frame.Interpolation <= 1, "Frame bounds");
-                steps += frame.Steps;
-                Check(std::abs(steps + double(frame.Interpolation) - (i + 1.0) * hz / fps) < 1e-5,
-                    "Prediction lost fractional steps or replayed a backlog");
-            }
-            Check(steps == 5u * hz, "Wrong number of prediction steps over five seconds");
+        FixedStepAccumulator clock{60};
+        unsigned steps = 0;
+        for (int i = 0; i < 5 * fps; ++i) {
+            const auto frame = clock.Advance(1.0 / fps);
+            Check(frame.Elapsed == static_cast<float>(1.0 / fps), "Scaled the frame delta");
+            Check(frame.Steps <= 6 && frame.Interpolation >= 0 && frame.Interpolation <= 1, "Frame bounds");
+            steps += frame.Steps;
+            Check(std::abs(steps + double(frame.Interpolation) - (i + 1.0) * 60 / fps) < 1e-5,
+                  "Lost fractional steps or replayed a backlog");
         }
+        Check(steps == 300, "Wrong number of fixed steps over five seconds");
     }
-
-    clock.Reset();
-    const auto slow = clock.Advance(1., 40. / 60.);
-    Check(slow.Elapsed == .1f && slow.Steps == 4, "Clamp elapsed time before scaling prediction");
+    FixedStepAccumulator clock{60};
     Check(clock.Advance(1.).Steps == 6, "Default frame catch-up limit");
     Check(clock.Advance(0.).Steps == 0, "Deferred work after a stalled frame");
     clock.Reset();
-    for (double invalid : {0., -1., 1.1, std::numeric_limits<double>::quiet_NaN()}) {
-        const auto frame = clock.Advance(step, invalid);
-        Check(frame.Steps == 1 && frame.Interpolation == 0, "Invalid prediction rate poisoned the clock");
-    }
-
-    Check(clock.Advance(step, .5).Interpolation == .5f, "Lost partial step");
-    Check(clock.Advance(step * .5).Steps == 1, "Rate change discarded the prior fractional step");
-    clock.Advance(step, .5);
+    Check(clock.Advance(step * .5).Interpolation == .5f, "Lost partial step");
     clock.Reset(); // Paused or awaiting admission.
     Check(clock.Advance(step * .5).Steps == 0, "Resumed with a partial step from before the pause");
     FixedStepAccumulator nextSession{60};
@@ -264,16 +250,15 @@ void ProjectSimulationRates() {
         unsigned total = 0;
         double earned = 0;
         for (int i = 0; i < 600; ++i) {
-            const auto rate = i < 240 || i >= 480 ? 1. : 5. / 6.;
-            const auto frame = simulation.Advance(1. / 60., rate);
-            earned += rate * hz / 60.;
+            const auto frame = simulation.Advance(1. / 60.);
+            earned += hz / 60.;
             total += frame.Steps;
             Check(frame.Elapsed == static_cast<float>(1. / 60.) &&
                 std::abs(total + double(frame.Interpolation) - earned) < 1e-5,
-                "Project rate scaled display time or discarded fractional prediction");
-            if (hz == 30 && i < 240)
+                "Project rate scaled display time or discarded fractional steps");
+            if (hz == 30)
                 Check(frame.Steps == unsigned(i % 2) && frame.Interpolation == (i % 2 ? 0.f : .5f),
-                    "30 Hz prediction did not alternate on a 60 FPS display");
+                    "30 Hz simulation did not alternate on a 60 FPS display");
         }
         simulation.Reset();
         Check(simulation.Advance(.75 / hz).Steps == 0, "Pause retained old project phase");
@@ -284,10 +269,10 @@ void ProjectSimulationRates() {
     }
 }
 
-void PredictionBetweenPresents() {
+void StepsBetweenPresents() {
     const FrameSchedule::Time start{};
     // A headless client wakes at 60 Hz. A capped window pumps the link
-    // between presentations. Neither path waits for a render to predict.
+    // between presentations. Neither path waits for a render to simulate.
     for (const auto plan : {FramePlan{true, false, 60}, FramePlan{true, true, 15}}) {
         FixedStepAccumulator simulation{60};
         FrameSchedule schedule{60};
@@ -296,13 +281,13 @@ void PredictionBetweenPresents() {
         for (int i = 0; i < 400 && now < start + 5s; ++i) {
             const bool render = schedule.Begin(now, plan.Fps) && plan.Visible;
             const auto next = std::min(now + schedule.Remaining(now), start + 5s);
-            const auto frame = simulation.Advance(std::chrono::duration<double>(next - now).count(), 40. / 60.);
+            const auto frame = simulation.Advance(std::chrono::duration<double>(next - now).count());
             steps += frame.Steps;
             if (!render) skippedSteps += frame.Steps;
             now = next;
         }
-        Check(steps == 200 && skippedSteps > 0 && (plan.Visible || skippedSteps == steps),
-            "Non-rendered frames lost prediction time");
+        Check(steps == 300 && skippedSteps > 0 && (plan.Visible || skippedSteps == steps),
+            "Non-rendered frames lost simulation time");
     }
 }
 
@@ -565,7 +550,7 @@ void TimedSubmission() {
         const auto recorded = history.Finish(draw, end, 2560, 1440);
         if (recorded > 0ns) ++late;
         Check(recorded == (overrun ? 234us : 0us) &&
-            history.AdvanceWake(schedule, start, .25f, 1., end) == 0ns &&
+            history.AdvanceWake(schedule, start, .25f, end) == 0ns &&
             schedule.Deadline() == deadline, "Overrun or submission shifted the update deadline");
         start = end + schedule.Remaining(end);
         Check(start == std::max(end, deadline), "Waited twice or skipped a frame");
@@ -589,7 +574,7 @@ void SubmissionResets() {
     for (int i = 0; i < 2; ++i) {
         const auto start = run.Now;
         Check(!run.Step(3ms, 3ms).EarliestSubmit, "No room left for acquiring the update phase");
-        const auto shift = run.History.AdvanceWake(run.Schedule, start, .45f, 1., start + 6ms);
+        const auto shift = run.History.AdvanceWake(run.Schedule, start, .45f, start + 6ms);
         Check(shift == (i ? 500us : 0us), "Submission warmup blocked the phase adjustment");
         run.Now = run.Schedule.Deadline();
     }
@@ -711,7 +696,7 @@ void AlternatingReceivePhase(unsigned simulationHz) {
             const bool slow = simulationHz == 60 ? !(i % 2) : (i % 4 == 1 || i % 4 == 2);
             const auto sample = start + (slow ? 1400us : 200us);
             const auto elapsed = duration<double>(sample - previous).count();
-            const auto update = simulation.Advance(elapsed, 1.);
+            const auto update = simulation.Advance(elapsed);
             previous = sample;
             steps += update.Steps;
             const auto consumed = (steps + double(update.Interpolation)) * simulation.StepSeconds;
@@ -738,7 +723,7 @@ void AlternatingReceivePhase(unsigned simulationHz) {
             auto shift = 0ns;
             if (active) {
                 Check(active->Finish(draw, end, 1280, 720) == 0ns, "Synthetic frame exhausted its budget");
-                shift = active->AdvanceWake(schedule, previous, update.Interpolation, 1., end);
+                shift = active->AdvanceWake(schedule, previous, update.Interpolation, end);
                 if (shift > 0ns) {
                     ++shifts;
                     Check(shift == 500us && i < 48, "Continued pulling a settled anchor forward");
@@ -758,28 +743,26 @@ void AlternatingReceivePhase(unsigned simulationHz) {
 
 void WakePhaseLimits() {
     using Ns = std::chrono::nanoseconds;
-    const auto probe = [](SmoothingRun& run, float fraction = .9f, double rate = 1., Ns idle = 2ms,
+    const auto probe = [](SmoothingRun& run, float fraction = .9f, Ns idle = 2ms,
                           unsigned width = 1280, Ns sampleOffset = 0ns) {
         const auto start = run.Now;
         const auto interval = std::chrono::duration_cast<Ns>(1s) / run.Policy.GetSettings().TargetFrameRate;
         run.Step(3ms, interval - 3ms - idle, 0ns, width);
         const auto end = run.Now - run.TailWait;
         const auto deadline = run.Schedule.Deadline();
-        const auto shift = run.History.AdvanceWake(run.Schedule, start + sampleOffset, fraction, rate, end);
-        Check(run.History.AdvanceWake(run.Schedule, start + sampleOffset, fraction, rate, end) == 0ns &&
+        const auto shift = run.History.AdvanceWake(run.Schedule, start + sampleOffset, fraction, end);
+        Check(run.History.AdvanceWake(run.Schedule, start + sampleOffset, fraction, end) == 0ns &&
             run.Schedule.Deadline() == deadline - shift, "A single frame advanced twice");
         run.Now = end + run.Schedule.Remaining(end);
         return shift;
     };
     SmoothingRun limits;
-    Check(probe(limits) == 0ns && probe(limits, .5f) == 0ns && probe(limits, .9f, 1., 999us) == 0ns &&
-        probe(limits, .9f, 1., 1ms) == 500us, "Wrong wake phase or idle threshold");
-    Check(probe(limits, .9f, .999999) == 0ns && probe(limits) == 0ns && probe(limits) == 500us,
-        "Adjusted during a prediction-rate change");
-    Check(probe(limits, .9f, 1., 2ms, 0) == 0ns &&
-        probe(limits, .9f, 1., 2ms, 1280, -1us) == 0ns &&
+    Check(probe(limits) == 0ns && probe(limits, .5f) == 0ns && probe(limits, .9f, 999us) == 0ns &&
+        probe(limits, .9f, 1ms) == 500us, "Wrong wake phase or idle threshold");
+    Check(probe(limits, .9f, 2ms, 0) == 0ns &&
+        probe(limits, .9f, 2ms, 1280, -1us) == 0ns &&
         probe(limits, std::numeric_limits<float>::quiet_NaN()) == 0ns &&
-        probe(limits, .9f, 1., -1ms) == 0ns, "Adjusted after a miss, invalid clock, bad sample or overload");
+        probe(limits, .9f, -1ms) == 0ns, "Adjusted after a miss, invalid clock, bad sample or overload");
     SmoothingRun largeEpoch;
     largeEpoch.Now = FrameSchedule::Time::max() - 35ms;
     Check(probe(largeEpoch) == 0ns && probe(largeEpoch, .75f) == 500us,
@@ -799,7 +782,7 @@ void WakePhaseLimits() {
     for (const auto fps : {30, 60}) {
         const FramePlan plan{true, true, fps};
         Check(!modes.History.Configure(plan, true, true, fps == 60, PresentationMode::Mailbox) &&
-            modes.History.AdvanceWake(modes.Schedule, modes.Now, .9f, 1., modes.Now) == 0ns,
+            modes.History.AdvanceWake(modes.Schedule, modes.Now, .9f, modes.Now) == 0ns,
             "Applied phase correction to a low cap or VSync");
     }
 
@@ -811,8 +794,8 @@ void WakePhaseLimits() {
         Check(bounded.Policy.SetFrameSmoothing(false) && bounded.Policy.SetFrameSmoothing(true),
             "Could not toggle smoothing");
         Check(bounded.Policy.SetTargetFrameRate(120) && probe(bounded) == 0ns &&
-            bounded.Policy.SetTargetFrameRate(60) && probe(bounded, .9f, .5) == 0ns &&
-            probe(bounded, .9f, 1., 2ms, 0) == 0ns, "Invalid phase adjustment");
+            bounded.Policy.SetTargetFrameRate(60) && probe(bounded, .9f) == 0ns &&
+            probe(bounded, .9f, 2ms, 0) == 0ns, "Invalid phase adjustment");
         for (int j = 0; j < 3; ++j) if (probe(bounded) > 0ns) ++moved;
     }
     Check(moved == 9, "Rearmed the phase allowance on a transient change");
@@ -820,7 +803,7 @@ void WakePhaseLimits() {
     Check(probe(bounded) == 0ns && probe(bounded) == 500us, "A genuine missed cycle did not renew the allowance");
 }
 
-void ReplicatedFrameBudget() {
+void ConnectedFrameBudget() {
     FrameSchedule schedule{60};
     FixedStepAccumulator simulation{60};
     FrameSchedule::Time start{}, previous{};
@@ -849,7 +832,7 @@ void ReplicatedFrameBudget() {
 void BusyWindow() {
     const FramePlan capped{true, true, 60};
     for (const auto mode : {PresentationMode::Mailbox, PresentationMode::Immediate}) {
-        Check(capped.SkipBusySurface(true, mode), "Visible replicated simulation waited for a busy surface");
+        Check(capped.SkipBusySurface(true, mode), "Visible connected simulation waited for a busy surface");
         Check(!capped.SkipBusySurface(false, mode) &&
               !FramePlan{true, true, 0}.SkipBusySurface(true, mode) &&
               !FramePlan{false, true, 60}.SkipBusySurface(true, mode) &&
@@ -900,11 +883,11 @@ int main() {
         AlternatingReceivePhase(60);
         AlternatingReceivePhase(30);
         WakePhaseLimits();
-        ReplicatedFrameBudget();
+        ConnectedFrameBudget();
         BusyWindow();
-        PredictionSteps();
+        FixedSteps();
         ProjectSimulationRates();
-        PredictionBetweenPresents();
+        StepsBetweenPresents();
 #if defined(_WIN32)
         PowerHints();
 #endif

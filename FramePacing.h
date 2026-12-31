@@ -16,8 +16,8 @@ struct FramePlan {
 
     // A busy surface must not block a running multiplayer link. Only skip
     // when the host already owns the next wake-up, including after a miss.
-    bool SkipBusySurface(bool replicated, GRuntime::PresentationMode mode) const {
-        return replicated && Visible && Advance && Fps > 0 &&
+    bool SkipBusySurface(bool connected, GRuntime::PresentationMode mode) const {
+        return connected && Visible && Advance && Fps > 0 &&
             (mode == GRuntime::PresentationMode::Mailbox || mode == GRuntime::PresentationMode::Immediate);
     }
 };
@@ -64,7 +64,7 @@ public:
         float Interpolation;
     };
     void Reset() { _Remainder = 0; }
-    Frame Advance(double elapsed, double predictionRate = 1.0);
+    Frame Advance(double elapsed);
 
 private:
     const double _MaxSteps;
@@ -113,15 +113,15 @@ public:
     // Include the complete tail through EndFrame and the project tick.
     Ns Finish(Time draw, Time end, std::uint32_t width, std::uint32_t height);
     // Once per successful Finish, before querying the actual remaining wait.
-    Ns AdvanceWake(FrameSchedule& schedule, Time sample, float interpolation, double predictionRate, Time end);
+    Ns AdvanceWake(FrameSchedule& schedule, Time sample, float interpolation, Time end);
 
 private:
-    void ResetHistory() { _Samples = 0; _PhasePending = false; _UnitRate = false; }
+    void ResetHistory() { _Samples = 0; _PhasePending = false; _ValidSample = false; }
     std::array<Ns, 8> _Before{}, _Tail{};
     std::size_t _Samples = 0;
     static constexpr unsigned SubmissionWarmup = 8;
     unsigned _SubmissionSamples = 0;
-    bool _PhasePending = false, _UnitRate = false, _MixedCadence = false;
+    bool _PhasePending = false, _ValidSample = false, _MixedCadence = false;
     bool _TimedSubmission = false, _Focused = false;
     Time _Start{}, _Ready{}, _Deadline{};
     int _Fps = 0;

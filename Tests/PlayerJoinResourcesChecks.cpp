@@ -59,6 +59,10 @@ struct Assets {
         add(3, {1});
         add(4, {3});
         add(5, {}); // Missing and unreachable from the requested roots.
+        Json::Value dependency;
+        dependency["Guid"] = Guid;
+        dependency["LocalID"] = 1;
+        manifest["Artifacts"][0]["Dependencies"].append(dependency);
         Write(Root / "Player.json", PreparedResources::JsonText(manifest));
     }
 };
@@ -238,6 +242,25 @@ void Exercise(const char* sdk, std::string_view scenario) {
     Check(!provider.IsMissing(roots.back()) && provider.IsMissing({GRuntime::BuiltinMeshGuid, 99}),
         "Builtin primitive lookup used the local artifact catalog");
     Check(!resident(1), "Read a resource before initial load");
+    if (scenario == "Startup" || scenario == "MissingScene") {
+        const auto startup = package.FirstSceneReference();
+        const auto file = assets.Root / "Artifact" / PreparedResources::ArtifactFilename(startup.Guid, startup.LocalID);
+        if (scenario == "MissingScene") {
+            Check(fs::remove(file) && loader.Begin(std::array{startup}, error), error);
+            Check(!Finish(loader, error) && error.find(startup.Guid) != error.npos && !resident(1) &&
+                  runtime->GetProjectSettings() == original, "Missing scene was not rejected atomically");
+            return;
+        }
+        Check(loader.Begin(std::array{startup}, error) && Finish(loader, error), error);
+        Check(fs::remove(file) && fs::remove(assets.Path(1)) && resident(1) && !resident(4),
+              "Startup dependency closure was not isolated");
+        GRuntime::IScene* scene = nullptr;
+        Check(package.LoadFirstScene(*runtime, scene, error) && scene && scene->GetChildCount(), error);
+        Check(resident(1) && resident(4), "Lost resident or dynamic local prefab after startup");
+        loader.Cancel();
+        Check(!resident(1) && !resident(4), "Cancelled startup still granted artifact access");
+        return;
+    }
     if (scenario == "Failure") Write(assets.Path(3), "bad");
     Check(loader.Begin(roots, error), error);
     Check(runtime->GetProjectSettings() == original, "Settings applied during submission");
@@ -252,7 +275,7 @@ void Exercise(const char* sdk, std::string_view scenario) {
         Check(!Finish(old, error) && !resident(1) && runtime->GetProjectSettings() == original,
             "Obsolete join modified the replacement");
         Check(fresh.Begin({}, error) && Finish(fresh, error) && runtime->GetProjectSettings() == staged,
-            "Empty tree failed to publish settings");
+            "Empty resource plan failed to publish settings");
     } else if (scenario == "Failure") {
         Check(!Finish(loader, error) && error.find(Guid) != std::string::npos,
             "Truncated dependency not diagnosed");
@@ -279,7 +302,7 @@ void Exercise(const char* sdk, std::string_view scenario) {
         Check(loader.Progress() == first + Assets::Bytes(4).size() + 1, "Read a resident dependency again");
         bool done = false;
         Check(loader.Begin(roots, error) && loader.Poll(done, error) && done,
-            "A resident page with builtin meshes stalled replication");
+            "A resident root with builtin meshes stalled local preparation");
     }
 }
 }
