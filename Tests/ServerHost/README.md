@@ -1,6 +1,6 @@
 # 游戏服务器宿主契约与回环联调
 
-服务器项目可以在同一份 GameLogic 动态库中同时提供两个入口。[脚本入口](../../../GRuntime/Api/RuntimeScriptApi.h)发布脚本和游戏模块目录，当前脚本 ABI 为 22，Runtime ABI 为 12。Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)单独采用 ABI 1。普通项目无须导出服务器入口。使用同版本的 C++20 SDK、目标架构和运行库构建 Player 与 GameLogic。
+服务器项目可以在同一份 GameLogic 动态库中同时提供两个入口。[脚本入口](../../../GRuntime/Api/RuntimeScriptApi.h)发布脚本和游戏模块目录，当前脚本 ABI 为 23，Runtime ABI 为 13。Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)单独采用 ABI 1。普通项目无须导出服务器入口。使用同版本的 C++20 SDK、目标架构和运行库构建 Player 与 GameLogic。
 
 服务器根据版本 4 的项目设置[选择物理后端](../Hosting/README.md#启动时选择物理后端)，可在 `--hosted` 后追加一次 `--physics-backend Jolt` 或 `--physics-backend PhysX`。自定义 Host 仍由项目确定入场规则，内置复制的 `GS.REPL.7` 握手仅用于内置复制连接。服务器每步推进 `1 / SimulationHz` 秒。自定义 Host 可通过 `GetProjectSettings().SimulationHz` 读取本端频率，并由项目协议核对客户端频率。
 

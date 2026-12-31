@@ -74,7 +74,7 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 | `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。Prefab 主产物的 `SourcePath` 为区分大小写的 Assets 相对路径，例如 `Prefabs/Character.prefab`。 |
 | `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置版本 4，`SimulationHz` 必须为 15 至 120 的整数，新项目默认为 60。顶层 `PhysicsBackend` 必填，取值为 `Jolt` 或 `PhysX`。启动时必须能解析并加载首个启用场景。 |
 
-工程用 Runtime ABI 12、脚本 ABI 22 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
+工程用 Runtime ABI 13、脚本 ABI 23 的同版 SDK 一起重建 GameLogic、GPlayer 和 GameSproutServer。内置复制模块标记不匹配时，客户端在入场前报 `GameLogic Framework replication version mismatch`，服务器在加载阶段报 `REPLICATION_VERSION_MISMATCH`。同时提供两端 Host 的项目继续走自定义 Host。带复制标记但只给出一端 Host 的混合导出会被拒绝。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 用两个独立动态库覆盖当前和无效标记。
 
 ## 启动时选择物理后端
 

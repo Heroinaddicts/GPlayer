@@ -4,7 +4,7 @@
 
 ## 启动与状态
 
-使用 Runtime ABI 12、脚本 ABI 22 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置复制的 `GS.REPL.7` 握手。自定义协议可从 `GetProjectSettings().SimulationHz` 读取本端模拟频率，由项目自行在准入时核对两端频率。
+使用 Runtime ABI 13、脚本 ABI 23 的同版 SDK 构建两端。[物理后端](../Hosting/README.md#启动时选择物理后端)默认取自项目设置，测试时应给服务器和各客户端选择相同后端。这个示例使用自定义 Host，其 UDP 协议不包含内置复制的 `GS.REPL.7` 握手。自定义协议可从 `GetProjectSettings().SimulationHz` 读取本端模拟频率，由项目自行在准入时核对两端频率。
 
 Player 的[服务器入口](../../Api/GameSproutHost/ServerHostApi.h)使用 ABI 1，[客户端入口](../../Api/GameSproutHost/ClientHostApi.h)使用 ABI 2。两者都在 `GameSproutHost` 命名空间中。包含 `<GameSproutHost/ServerHostApi.h>` 和 `<GameSproutHost/ClientHostApi.h>`，用同一版 SDK 重建 GameLogic 和 Player。独立 CMake 项目可引入 [HostApi.cmake](../../HostApi.cmake) 并链接 `GameSproutHost::Api`。
 

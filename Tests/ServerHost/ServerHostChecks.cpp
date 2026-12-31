@@ -1,5 +1,6 @@
 #include "../HostCheckPlatform.h"
 #include <GameSproutHost/ServerHostApi.h>
+#include "../../PackagedGameLogic.h"
 #include <chrono>
 #include <iostream>
 #include <memory>
@@ -198,6 +199,18 @@ void Exercise(const ServerHostAPI& api, IGRuntime& runtime, const Audit& audit) 
     Socket{}.Bind(port);
 }
 
+void CheckScriptAbi(const char* path, bool matching) {
+    const auto library = Load(std::filesystem::absolute(std::filesystem::path(reinterpret_cast<const char8_t*>(path))));
+    Check(library != nullptr, "Cannot load script ABI fixture");
+    const auto get = reinterpret_cast<fGetScriptModule>(Symbol(library, ScriptModuleEntryName));
+    const auto* catalog = get ? get() : nullptr;
+    const auto* accepted = GPlayer::ReadPackagedGameLogic(library);
+    const bool correct = catalog && (catalog->Version == ScriptModuleABIVersion) == matching &&
+        accepted == (matching ? catalog : nullptr);
+    Check(Unload(library), "Cannot unload script ABI fixture");
+    Check(correct, matching ? "Matching GameLogic rejected" : "Expected a mismatched export and rejection");
+}
+
 void Test(Library library, const char* sdk) {
     auto scripts = reinterpret_cast<fGetScriptModule>(Symbol(library, ScriptModuleEntryName));
     auto get = reinterpret_cast<fGetServerHost>(Symbol(library, ServerHostEntryName));
@@ -220,8 +233,14 @@ void Test(Library library, const char* sdk) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) return 2;
     try {
+        if (argc == 4 && std::string_view(argv[1]) == "--script-abi") {
+            CheckScriptAbi(argv[2], true);
+            CheckScriptAbi(argv[3], false);
+            std::cout << "PASS packaged GameLogic ABI " << ScriptModuleABIVersion << " and mismatch rejection\n";
+            return 0;
+        }
+        if (argc != 3) return 2;
 #if defined(_WIN32)
         Winsock network;
 #endif
