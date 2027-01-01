@@ -9,6 +9,13 @@
 
 namespace GPlayer {
 namespace {
+// JsonCpp's isUInt* also accepts integral floating-point values. Package
+// metadata must use integer tokens, especially for exact 64-bit byte counts.
+bool IsUnsignedInteger(const Json::Value& value, std::uint64_t limit) {
+    return (value.type() == Json::intValue || value.type() == Json::uintValue) &&
+        value.isUInt64() && value.asUInt64() <= limit;
+}
+
 std::filesystem::path PackageFilePath(std::filesystem::path path) {
 #if defined(_WIN32)
     // The artifact name alone may push a short package root past MAX_PATH.
@@ -77,14 +84,25 @@ bool Package::Open(const std::filesystem::path& directory, std::string& error) {
     std::map<std::string, GRuntime::ResourceReference> prefabs;
     for (const auto& entry : manifest["Artifacts"]) {
         Key key;
-        if (!PreparedResources::ArtifactKey(entry, key) || !entry["Type"].isUInt() || entry["Type"].asUInt() > UINT16_MAX ||
-            !entry["DataVersion"].isUInt() || !entry["Size"].isUInt64() || !entry["Descriptor"].isObject()) {
-            error = "Invalid Player artifact record";
+        if (!PreparedResources::ArtifactKey(entry, key)) {
+            error = "Invalid Player artifact identity";
             return false;
         }
+        const auto invalid = [&](const char* field) {
+            error = "Invalid Player artifact " + std::string(field) + ": " +
+                PreparedResources::ArtifactFilename(key.first, key.second);
+            return false;
+        };
+        if (!IsUnsignedInteger(entry["Type"], UINT16_MAX)) return invalid("Type");
+        if (!IsUnsignedInteger(entry["DataVersion"], UINT32_MAX)) return invalid("DataVersion");
+        if (!IsUnsignedInteger(entry["Size"], UINT64_MAX)) return invalid("Size");
+        if (!entry["Descriptor"].isObject()) return invalid("Descriptor");
         const auto type = static_cast<eAssetType>(entry["Type"].asUInt());
-        if (type == eAssetType::Unknown || entry["DataVersion"].asUInt() != PreparedResources::CurrentDataVersion(type)) {
-            error = "Unsupported Player artifact: " + PreparedResources::ArtifactFilename(key.first, key.second);
+        if (type == eAssetType::Unknown) return invalid("Type");
+        const auto version = PreparedResources::CurrentDataVersion(type);
+        if (entry["DataVersion"].asUInt() != version) {
+            error = "Unsupported Player artifact DataVersion " + std::to_string(entry["DataVersion"].asUInt()) +
+                " (expected " + std::to_string(version) + "): " + PreparedResources::ArtifactFilename(key.first, key.second);
             return false;
         }
         Entry artifact{type, entry["Size"].asUInt64(), entry["Descriptor"], {}};

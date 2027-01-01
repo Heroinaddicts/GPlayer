@@ -1,5 +1,7 @@
 #include <GameSproutHost/ClientHostApi.h>
 #include <GameSproutHost/ServerHostApi.h>
+#include <GRuntimeExport.h>
+#include <RuntimeScriptApi.h>
 #include <string_view>
 #include <type_traits>
 
@@ -9,6 +11,8 @@
 
 using namespace GameSproutHost;
 
+static_assert(GRuntime::RuntimeABIVersion == 15);
+static_assert(GRuntime::ScriptModuleABIVersion == 25);
 static_assert(ServerHostABIVersion == 1);
 static_assert(std::string_view(ServerHostEntryName) == "GetGameSproutServerHost");
 static_assert(std::is_trivially_copyable_v<ServerHostLaunch>);

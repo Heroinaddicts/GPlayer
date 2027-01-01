@@ -23,7 +23,7 @@ Visual Studio 中展开 `GameSproutHostApi` 可查看公开头。`GameSproutHost
 
 ## 目标端和脚本类型
 
-客户端和服务器各自加载一份 GameLogic，要求 Runtime ABI 13、脚本 ABI 23 以及 [FrameworkModuleVersion](../GameSproutFramework/Api/GameSproutFramework/FrameworkApi.h) 7。脚本工具的 `--target client` 为默认目标，产物放入 `Library/ScriptBuild/Build/Output`。`--target server` 使用 `Library/ScriptBuildServer/Build/Output`。编译器在各自的 `Sources/GameLogic.target` 写入小写端名和 LF。两端分别装包。
+客户端和服务器各自加载一份 GameLogic，要求 Runtime ABI 15、脚本 ABI 25 以及 [FrameworkModuleVersion](../GameSproutFramework/Api/GameSproutFramework/FrameworkApi.h) 7。脚本工具的 `--target client` 为默认目标，产物放入 `Library/ScriptBuild/Build/Output`。`--target server` 使用 `Library/ScriptBuildServer/Build/Output`。编译器在各自的 `Sources/GameLogic.target` 写入小写端名和 LF。两端分别装包。
 
 宿主在调用脚本和 Host 入口前核验 `GetGameSproutFrameworkVersion()` 与 `GetGameSproutFrameworkTarget()`。客户端目标为 2，只导出 `GetGameSproutClientTarget` 端标识。服务器目标为 1，只导出 `GetGameSproutServerTarget` 端标识。缺标、双标或错端均拒绝，纯组件与自定义 Host 库同样需要标识。无脚本的客户端包可以省略动态库。
 
@@ -31,6 +31,14 @@ Visual Studio 中展开 `GameSproutHostApi` 可查看公开头。`GameSproutHost
 
 - 场景只挂接 `GFramework::ComponentScript`，用 `GAMESPROUT_COMPONENT_SCRIPT(Type)` 声明，目标恒为 `Any`。
 - [项目脚本](../GameSproutFramework/Api/GameSproutFramework/Scripts.h) 继承 `GFramework::ClientScript`、`ServerScript` 或 `CommonScript`，分别用 `GAMESPROUT_CLIENT_SCRIPT(Type)`、`GAMESPROUT_SERVER_SCRIPT(Type)` 或 `GAMESPROUT_COMMON_SCRIPT(Type)` 声明。每个 Runtime 独立构造自己的项目模块。没有连接时客户端仍执行客户端模块与通用模块。
+
+## 场景与形变资源
+
+两个宿主按 [CurrentDataVersion](../PreparedResources/PreparedAssetType.h) 校验包内每个工件。清单的 `Type`、`DataVersion` 和 `Size` 必须是非负整数。换用新 SDK 后需要重新导入和打包。当前 Mesh 为 6，AnimationClip、Scene、Prefab、Model 和 Shader 为 4，AvatarMask 为 3。Mesh 的每个形变通道必须声明 `Mode`，取值为 `Clamped` 或 `LinearExtrapolation`。宿主不转换资源。
+
+编辑器和 Player 共用场景文档与工件解码。客户端入场按首场景依赖表读取本地工件。资源可共享，每个实例的权重和实时修改由 Runtime 组件分别持有。无窗服务端按需读取逻辑骨架、动画和碰撞数据，装配作者默认值时允许包中省略纯显示资源。参与形变绑定、表面跟随或驱动求值的网格仍须保留。场景恢复后，跟随源和驱动引用的动画组件指向本次装配的实例，参数覆盖不写回场景。
+
+独立配置 [Tests](Tests/CMakeLists.txt) 后运行 `ctest -R "^Player\.(ArtifactVersions|DeformationAssets|PackageDeformation|PackageServerLogic)$" --output-on-failure`。前两项验证清单、工件与外推区间，后两项通过同版 Runtime 验证两端场景重载、表面绑定和驱动参数。均不创建图形视口。
 
 ## 内置玩家连接
 

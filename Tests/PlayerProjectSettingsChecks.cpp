@@ -97,6 +97,45 @@ int CheckPackagePaths(TemporaryPackage& fixture, bool link) {
 }
 #endif
 
+void CheckArtifactVersions(const fs::path& directory) {
+    const auto path = directory / "Player.json";
+    Json::Value manifest;
+    std::ifstream(path) >> manifest;
+    auto& item = manifest["Artifacts"][1];
+    constexpr auto guid = "1234567890abcdef1234567890abcdef";
+    item["Guid"] = guid;
+    item["LocalID"] = 2u;
+    item["Size"] = 8u;
+    item["Descriptor"] = Json::Value(Json::objectValue);
+    item["Dependencies"] = Json::Value(Json::arrayValue);
+    GPlayer::Package package;
+    std::string error;
+    for (auto type : {eAssetType::Mesh, eAssetType::AnimationClip, eAssetType::AvatarMask, eAssetType::Shader,
+                      eAssetType::Model}) {
+        const auto version = PreparedResources::CurrentDataVersion(type);
+        item["Type"] = static_cast<unsigned>(type);
+        item["DataVersion"] = version;
+        Write(path, PreparedResources::JsonText(manifest));
+        Check(package.Open(directory, error), error);
+        const auto revision = package.GetRevision();
+        const auto reject = [&](const char* field, Json::Value invalid) {
+            const auto original = item[field];
+            item[field] = std::move(invalid);
+            Write(path, PreparedResources::JsonText(manifest));
+            item[field] = original;
+            error.clear();
+            Check(!package.Open(directory, error) && package.GetRevision() == revision && error.find(field) != error.npos &&
+                error.find(PreparedResources::ArtifactFilename(guid, 2)) != error.npos,
+                std::string("Wrong artifact accepted or missing identity for ") + field + ": " + error);
+        };
+        reject("DataVersion", version + 1);
+        reject("DataVersion", double(version));
+        reject("Type", double(static_cast<unsigned>(type)));
+        reject("Size", 8.0);
+        reject("Descriptor", Json::Value(Json::arrayValue));
+    }
+}
+
 void CheckSimulationRate(GPlayer::Package& package, const fs::path& path) {
     GRuntime::RuntimeProjectSettings settings, loaded;
     Check(settings.SimulationHz == 60, "Unexpected default simulation rate");
@@ -216,6 +255,10 @@ int main(int argc, char** argv) {
 #endif
         if (argc == 2 && std::string_view(argv[1]) == "--prefab-paths") {
             CheckPrefabIndex(fixture.Directory);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--artifact-versions") {
+            CheckArtifactVersions(fixture.Directory);
             return 0;
         }
         GPlayer::Package package;

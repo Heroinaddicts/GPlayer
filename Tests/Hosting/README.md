@@ -75,7 +75,7 @@ cmake --build "$work/host" --config Release --target GameSproutServer
 | `Game/Player.json` | 当前版本的场景和产物清单，`Headless` 与 `GameLogic` 均须为布尔值 true。Prefab 主产物的 `SourcePath` 为区分大小写的 Assets 相对路径，例如 `Prefabs/Character.prefab`。 |
 | `Game/ProjectSettings.json` 和 `Game/Artifact/` | 项目设置版本 4，`SimulationHz` 必须为 15 至 120 的整数，新项目默认为 60。顶层 `PhysicsBackend` 必填，取值为 `Jolt` 或 `PhysX`。启动时必须能解析并加载首个启用场景。 |
 
-同版 Runtime ABI 13、脚本 ABI 23 的 SDK 分别重建服务端、客户端和各自的 GameLogic。宿主在调用 Host 或注册脚本前检查版本、目标数值以及唯一端标识。服务器拒绝码为 `FRAMEWORK_VERSION_MISMATCH` 或 `FRAMEWORK_TARGET_MISMATCH`，客户端输出对应的 version mismatch 或 target mismatch。自定义 Host 至少提供本端入口，只提供对端入口视为错误。两端均未导出 Host 时使用内置连接。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 使用真实动态库覆盖缺标、错端、双标、角色入口和版本错误。
+同版 Runtime ABI 15、脚本 ABI 25 的 SDK 分别重建服务端、客户端和各自的 GameLogic。宿主在调用 Host 或注册脚本前检查版本、目标数值以及唯一端标识。服务器拒绝码为 `FRAMEWORK_VERSION_MISMATCH` 或 `FRAMEWORK_TARGET_MISMATCH`，客户端输出对应的 version mismatch 或 target mismatch。自定义 Host 至少提供本端入口，只提供对端入口视为错误。两端均未导出 Host 时使用内置连接。[Player.ReplicationModuleVersion](../ReplicationAdmission/AdmissionChecks.cpp) 使用真实动态库覆盖缺标、错端、双标、角色入口和版本错误。
 
 ## 启动时选择物理后端
 

@@ -28,6 +28,12 @@ void WriteMesh(const std::filesystem::path& directory, Json::Value& manifest) {
     descriptor["IndexCount"] = 3u;
     descriptor["IndexFormat"] = "UInt32";
     descriptor["IndexOffset"] = Json::UInt64(sizeof(vertices));
+    descriptor["BlendShapes"] = Json::Value(Json::arrayValue);
+    descriptor["Bones"] = Json::Value(Json::arrayValue);
+    auto& section = descriptor["SubMeshes"][0];
+    section["FirstIndex"] = 0u;
+    section["IndexCount"] = 3u;
+    section["MaterialSlot"] = 0u;
     for (unsigned i = 0; i < 2; ++i) {
         Json::Value attribute;
         attribute["Semantic"] = i ? "Normal" : "Position";
