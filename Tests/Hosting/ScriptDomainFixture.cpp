@@ -3,6 +3,7 @@
 #include "../GameLogicTarget.h"
 #include <GameSproutHost/ServerHostApi.h>
 #include <GFrameworkApi.h>
+#include <GameSproutFramework/ConfigData.hpp>
 #include <RuntimeScriptApi.h>
 #include <array>
 #include <iostream>
@@ -18,6 +19,10 @@ constexpr auto Role = ScriptTarget::Client;
 #endif
 
 bool ServicesReady(IGRuntime* runtime) {
+    if (const auto data = GFramework::AcquireConfigData(runtime)) {
+        if (data->size() != 45 || data->back() != 'Q') return false;
+        std::cout << "CONFIG snapshot" << std::endl;
+    }
     auto* services = GFramework::GetServices(runtime);
     if (!services || !services->GetLogService() || !services->GetPlayers() ||
         services->GetPlayers()->QueryPlayer(1)) return false;

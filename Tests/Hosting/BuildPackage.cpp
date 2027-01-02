@@ -1,5 +1,6 @@
 #include "../PlayerFixture.h"
 #include "PreparedProjectSettings.h"
+#include "PreparedConfig.h"
 #include <iostream>
 #include <string_view>
 
@@ -127,11 +128,24 @@ int main(int argc, char** argv) {
     try {
         const bool withMesh = argc == 3 && std::string_view(argv[2]) == "--replication-assets";
         const bool replication = withMesh || (argc == 3 && std::string_view(argv[2]) == "--replication");
-        if (argc != 2 && !replication) return 1;
+        const bool config = argc == 3 && std::string_view(argv[2]) == "--config";
+        if (argc != 2 && !replication && !config) return 1;
         const auto directory = std::filesystem::path(argv[1]) / "Game";
         std::filesystem::create_directories(directory);
         if (replication) WriteReplicationScene(directory, withMesh);
         else PlayerFixture::WriteStartupScene(directory, true);
+        if (config) {
+            const auto path = directory / "Player.json";
+            Json::Value manifest;
+            std::ifstream(path) >> manifest;
+            std::string bytes("GSCFG001");
+            bytes.append(32, '\0').append("\1\0\0\0Q", 5);
+            manifest["Config"] = PreparedResources::ConfigRecord(
+                {reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size()});
+            std::filesystem::create_directory(directory / "Config");
+            PlayerFixture::Write(directory / "Config" / "Config.bin", bytes);
+            PlayerFixture::Write(path, PreparedResources::JsonText(manifest));
+        }
         PlayerFixture::Write(directory / "Server.json", R"({"buildId":"b102","hostProtocol":1})");
         GRuntime::RuntimeProjectSettings settings;
         settings.Tags.push_back({1, "Player"});

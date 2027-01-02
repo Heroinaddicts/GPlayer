@@ -1,6 +1,9 @@
 #include "PlayerPackage.h"
 #include "GRuntimeExport.h"
 #include "PreparedProjectSettings.h"
+#include "PreparedConfig.h"
+#include "../../GameSproutFramework/Api/GameSproutFramework/ConfigData.hpp"
+#include "../../GameSproutFramework/Api/GameSproutFramework/ConfigReader.hpp"
 #include "PlayerFixture.h"
 #include <array>
 #include <fstream>
@@ -29,6 +32,65 @@ struct TemporaryPackage {
 
 using PlayerFixture::Write;
 using PlayerFixture::WriteStartupScene;
+
+void CheckConfigData(const fs::path& directory) {
+    using namespace GFramework;
+    GPlayer::Package package;
+    std::string error;
+    Check(package.Open(directory, error) && !package.ConfigData(), "Empty project published config data");
+    std::unique_ptr<GRuntime::IGRuntime> first(Export(RUNTIME_LIBRARY_DIRECTORY));
+    std::unique_ptr<GRuntime::IGRuntime> second(Export(RUNTIME_LIBRARY_DIRECTORY));
+    Check(first && second, "Cannot load the Runtime SDK");
+    ConfigDataBinding binding, other;
+    Check(binding.Publish(first.get(), {}, error) && !AcquireConfigData(first.get()), "Expected no service");
+    const auto path = directory / "Player.json";
+    const auto file = directory / "Config" / "Config.bin";
+    fs::create_directory(file.parent_path());
+    Json::Value manifest;
+    std::ifstream(path) >> manifest;
+    std::vector<std::uint8_t> bytes(ConfigDetail::HeaderSize + 1);
+    std::copy(ConfigDetail::Magic.begin(), ConfigDetail::Magic.end(), bytes.begin());
+    bytes[ConfigDetail::HeaderSize - 4] = 1;
+    const auto writeConfig = [&] {
+        Write(file, {reinterpret_cast<const char*>(bytes.data()), bytes.size()});
+    };
+    const auto writeManifest = [&] {
+        manifest["Config"] = PreparedResources::ConfigRecord(bytes);
+        Write(path, PreparedResources::JsonText(manifest));
+    };
+    writeManifest();
+    Check(!package.Open(directory, error) && error.find("Config.bin") != std::string::npos, "Accepted missing data");
+    writeConfig();
+    Check(package.Open(directory, error) && package.ConfigData() && *package.ConfigData() == bytes, error);
+    Check(binding.Publish(first.get(), package.ConfigData(), error), error);
+    const auto pinned = AcquireConfigData(first.get());
+    Check(pinned == package.ConfigData() && !AcquireConfigData(second.get()), "Snapshot leaked across worlds");
+    Check(!other.Publish(first.get(), pinned, error), "Service name collision overwrote a binding");
+    Check(other.Publish(second.get(), pinned, error), error);
+
+    bytes.back() = 9;
+    writeConfig();
+    Check(!package.Open(directory, error) && package.ConfigData() == pinned, "Accepted a same-size replacement");
+    writeManifest();
+    Check(package.Open(directory, error) && binding.Publish(first.get(), package.ConfigData(), error), error);
+    Check(AcquireConfigData(first.get()) == package.ConfigData() && *package.ConfigData() == bytes &&
+          AcquireConfigData(second.get()) == pinned && pinned->back() == 0, "Publication mutated an older snapshot");
+    bytes.front() = 0;
+    writeConfig();
+    writeManifest();
+    Check(!package.Open(directory, error), "Accepted bad config magic");
+    manifest["Config"]["Size"] = Json::UInt64(ConfigDetail::MaxFileBytes + 1);
+    Write(path, PreparedResources::JsonText(manifest));
+    Check(!package.Open(directory, error), "Accepted oversized data");
+    manifest["Config"] = Json::Value();
+    Write(path, PreparedResources::JsonText(manifest));
+    Check(!package.Open(directory, error), "Accepted a null config record");
+    WriteStartupScene(directory, true);
+    Check(package.Open(directory, error) && !package.ConfigData(), "Retained stale package data");
+    Check(binding.Publish(first.get(), {}, error) && !AcquireConfigData(first.get()), "Did not remove config data");
+    other.Reset();
+    Check(!AcquireConfigData(second.get()) && !AcquireConfigData(nullptr), "Unregister retained a stale binding");
+}
 
 #if defined(_WIN32)
 int CheckPackagePaths(TemporaryPackage& fixture, bool link) {
@@ -259,6 +321,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--artifact-versions") {
             CheckArtifactVersions(fixture.Directory);
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--config-data") {
+            CheckConfigData(fixture.Directory);
             return 0;
         }
         GPlayer::Package package;

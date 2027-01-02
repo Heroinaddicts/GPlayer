@@ -57,6 +57,7 @@ public:
     }
     bool HasGameLogic() const { return _GameLogic; }
     bool Headless() const { return _Headless; }
+    std::shared_ptr<const std::vector<std::uint8_t>> ConfigData() const { return _Config; }
     std::uint64_t GetRevision() const override { return _Revision; }
 
 private:
@@ -72,6 +73,7 @@ private:
     PreparedResources::ResidentResources _Resident;
     std::map<std::string, GRuntime::ResourceReference> _Prefabs;
     std::vector<Key> _Scenes;
+    std::shared_ptr<const std::vector<std::uint8_t>> _Config;
     bool _GameLogic = false;
     bool _Headless = false;
 };

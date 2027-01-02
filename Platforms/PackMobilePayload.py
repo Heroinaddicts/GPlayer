@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import json
 from pathlib import Path
 import re
 import struct
@@ -14,6 +15,16 @@ ARTIFACT_NAME = re.compile(r"[0-9a-fA-F]{32}_[0-9]+\.gsasset")
 
 def write_package(source: Path, destination: Path) -> None:
     files = [source / "Player.json", source / "ProjectSettings.json"]
+    if files[0].is_symlink() or not files[0].is_file():
+        raise ValueError(f"Invalid payload manifest: {files[0]}")
+    manifest = json.loads(files[0].read_text(encoding="utf-8"))
+    if "Config" in manifest:
+        config = source / "Config" / "Config.bin"
+        record = manifest["Config"]
+        if (config.parent.is_symlink() or config.is_symlink() or not config.is_file()
+                or not isinstance(record, dict) or config.stat().st_size != record.get("Size")):
+            raise ValueError(f"Invalid packaged configuration: {config}")
+        files.append(config)
     for artifact in sorted((source / "Artifact").iterdir()):
         if not ARTIFACT_NAME.fullmatch(artifact.name):
             raise ValueError(f"Unexpected artifact name: {artifact.name}")

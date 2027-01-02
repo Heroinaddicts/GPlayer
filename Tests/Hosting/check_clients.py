@@ -92,12 +92,14 @@ def check_scripts(lines, *allowed, end_failed=False):
     print("PASS script lifecycle", *[name.decode() for name in allowed])
 
 
-def check_offline_and_server(player, server):
+def check_offline_and_server(player, server, config=False):
     # Offline and online clients both execute Client + Common.
     game = subprocess.run([player, "--headless", "--frames=3"], input=b"", capture_output=True, timeout=8,
                           creationflags=NO_WINDOW)
     assert game.returncode == 0, game
     check_scripts(game.stdout.splitlines(), b"Client", b"Common")
+    if config:
+        assert game.stdout.count(b"CONFIG snapshot") == 4, game
     assert b"[Game:37] host-init" in game.stderr and b"[Game:38] host-pump" in game.stderr, game
     with http.server.HTTPServer((LOOPBACK, 0), Handler) as controller:
         controller.timeout = 10
@@ -107,7 +109,18 @@ def check_offline_and_server(player, server):
         finally:
             output = finish(process, 1)
         check_scripts(output.encode().splitlines(), b"Server", b"Common")
+        if config:
+            assert output.count("CONFIG snapshot") == 4, output
         assert "[Game:37] host-init" in output, output
+
+
+def check_config(server, player, generator, client_logic, server_logic):
+    with tempfile.TemporaryDirectory(prefix="gs-config-") as temp:
+        host = Path(temp) / "host"
+        executable = stage(host, server, server_logic)
+        subprocess.run([generator, host, "--config"], check=True, timeout=10, creationflags=NO_WINDOW)
+        client = stage(Path(temp) / "client", player, client_logic, game=host / "Game")
+        check_offline_and_server(client, executable, config=True)
 
 
 class Client:
@@ -260,4 +273,7 @@ def main(server, player, logic, server_logic, fixture, server_fixture):
 
 
 if __name__ == "__main__":
-    main(*map(Path, sys.argv[1:]))
+    if sys.argv[1] == "--config":
+        check_config(*map(Path, sys.argv[2:]))
+    else:
+        main(*map(Path, sys.argv[1:]))

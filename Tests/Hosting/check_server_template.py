@@ -9,10 +9,11 @@ import tempfile
 def fixtures(root):
     player = Path(__file__).resolve().parents[2]
     source = player.parent
+    shutil.copytree(source / "GRuntime/Api", root / "GRuntime/Api")
     for name in ("GPlayer/Platforms/Linux/BuildServerTemplate.cmake",
                  "GPlayer/Platforms/Linux/CheckServerMarkers.cmake",
                  "GPlayer/Platforms/Linux/ReplicationWire.cpp", "GPlayer/Api/ReplicationWire.h",
-                 "Tools/LinuxFrameworkVersion.cmake", "GRuntime/Api/RuntimeTypeVisibility.h",
+                 "Tools/LinuxFrameworkVersion.cmake", "GameSproutFramework/Api/GameSproutFramework/ConfigData.hpp",
                  "GameSproutFramework/Api/GameSproutFramework/FrameworkApi.h"):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, root / name)
@@ -70,6 +71,8 @@ def check(root):
     wire_literal = re.search(r'#define\s+GPLAYER_REPLICATION_WIRE_TAG\s+"GS\.REPL\.(\d+)"', wire_header)
     wire = f"GS.REPL.{wire_literal[1]}\0".encode("ascii")
     assert wire == b"GS.REPL.9\0"
+    config_api = api.with_name("ConfigData.hpp")
+    config = b"GFramework.ConfigData.1\0"
     names = {"GameSproutServer", "libGRuntime.so"}
 
     def contents():
@@ -90,10 +93,10 @@ def check(root):
             assert ("physics=" + selection + "\0").encode() in contents()["libGRuntime.so"], result.stdout
         print("PASS", label)
 
-    def fake(data, kind="const", section=".gsframework"):
+    def fake(data, kind="const", section=".gsframework", name="example"):
         octets = ", ".join(map(str, data))
         return (f'[[gnu::used, gnu::retain, gnu::section("{section}")]] '
-                f'{kind} char example[] = {{{octets}}};')
+                f'{kind} char {name}[] = {{{octets}}};')
 
     run("marker elsewhere in ELF", fake(marker, section=".decoy"), "exactly one .gsframework", emit_wire=False)
     out.mkdir()
@@ -113,8 +116,18 @@ def check(root):
         ("writable wire", wire, "", "10-byte read-only"),
     ):
         run(label, declaration + "\n" + fake(payload, kind, ".gswire"), message, emit_wire=False)
+    both = declaration + "\n" + fake(wire, section=".gswire", name="wire") + "\n"
+    run("service string outside section", both + fake(config, section=".decoy"),
+        "exactly one .gsconfig", emit_wire=False)
+    for label, payload, kind, message in (
+        ("wrong service", b"GFramework.ConfigData.9\0", "const", "Incorrect .gsconfig"),
+        ("nonzero service terminator", config[:-1] + b"x", "const", "Incorrect .gsconfig"),
+        ("repeated service", config * 2, "const", "24-byte read-only"),
+        ("writable service", config, "", "24-byte read-only"),
+    ):
+        run(label, both + fake(payload, kind, ".gsconfig"), message, emit_wire=False)
     run("replace old unmarked pair", declaration)
-    assert marker in contents()["GameSproutServer"] and wire in contents()["GameSproutServer"]
+    assert all(tag in contents()["GameSproutServer"] for tag in (marker, wire, config))
     run("previous GS.REPL.8 wire cannot replace the current pair",
         declaration + "\n" + fake(b"GS.REPL.8\0", section=".gswire"), "Incorrect .gswire", emit_wire=False)
     jolt, physx = root / "Jolt source", root / "PhysX source"
@@ -147,6 +160,9 @@ def check(root):
     run("wire version from host header", declaration)
     assert f"GS.REPL.{next_wire}\0".encode("ascii") in contents()["GameSproutServer"]
     assert changed in contents()["GameSproutServer"]
+    config_api.write_text(config_api.read_text().replace("GFramework.ConfigData.1", "GFramework.ConfigData.2"))
+    run("service name from config header", declaration)
+    assert b"GFramework.ConfigData.2\0" in contents()["GameSproutServer"]
 
 
 if __name__ == "__main__":

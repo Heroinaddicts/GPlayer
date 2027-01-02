@@ -8,6 +8,7 @@
 #include <Transport/ServiceLink.h>
 #include "Replication/GameLogicSymbol.h"
 #include <GameSproutFramework/FrameworkApi.h>
+#include <GameSproutFramework/ConfigData.hpp>
 #include <Session.h>
 #include "../../Tools/FrameTimingOptions.h"
 #if defined(_WIN32)
@@ -69,6 +70,7 @@ class World {
     GPlayer::PlayerLog Log;
     GPlayer::Package Package;
     std::unique_ptr<IGRuntime> Runtime;
+    GFramework::ConfigDataBinding Config;
 #if defined(_WIN32)
     HMODULE Library = nullptr;
 #else
@@ -129,6 +131,8 @@ public:
         if (!Runtime->SetScriptExecutionDomain(ScriptExecutionDomain::Server, error))
             throw Failure{"init", "SCRIPT_DOMAIN_FAILED"};
         Runtime->SetResourceProvider(&Package);
+        if (!Config.Publish(Runtime.get(), Package.ConfigData(), error))
+            throw Failure{"init", "CONFIG_SERVICE_FAILED"};
         Runtime->SetInputEnabled(false);
         if (!Package.LoadProjectSettings(*Runtime, error, physics)) {
             // Keep the failure report stable. Do not echo project values or
@@ -249,6 +253,7 @@ public:
             success = Runtime->EndExecution(error);
         }
         ProjectServices.reset();
+        Config.Reset();
         // Scene destruction can still call GameLogic's script Release methods.
         if (Runtime) Runtime->UnregisterLogListener(&Log);
         Runtime.reset();

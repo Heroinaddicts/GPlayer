@@ -79,6 +79,23 @@ if(GAMESPROUT_TEST_REPLICATION_COMPILER)
     endif()
 endif()
 
+if(APPLE)
+    set(client_fixture_type SHARED)
+else()
+    set(client_fixture_type MODULE)
+endif()
+add_library(ClientControlFixture ${client_fixture_type} ClientControlFixture.cpp ScriptDomainFixture.cpp)
+target_link_libraries(ClientControlFixture PRIVATE GameSproutHost::Api GameSproutFramework::Framework ${player_sdl})
+add_library(ServerControlFixture ${client_fixture_type} ScriptDomainFixture.cpp)
+target_compile_definitions(ServerControlFixture PRIVATE TEST_SERVER_TARGET)
+target_link_libraries(ServerControlFixture PRIVATE GameSproutHost::Api GameSproutFramework::Framework)
+add_dependencies(ServerHostingPackage ClientControlFixture ServerControlFixture GPlayer)
+add_test(NAME Player.ConfigHosts COMMAND "${Python3_EXECUTABLE}" -B
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_clients.py" --config "$<TARGET_FILE:GameSproutServer>"
+    "$<TARGET_FILE:GPlayer>" "$<TARGET_FILE:ServerFixture>"
+    "$<TARGET_FILE:ClientControlFixture>" "$<TARGET_FILE:ServerControlFixture>")
+set_tests_properties(Player.ConfigHosts PROPERTIES TIMEOUT 40)
+
 set(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC "" CACHE FILEPATH "Client library built from the Multiplayer.cpp sample")
 set(GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC "" CACHE FILEPATH "Server library built from the Multiplayer.cpp sample")
 if(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC OR GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC)
@@ -88,17 +105,6 @@ if(GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC OR GAMESPROUT_TEST_MULTIPLAYER_SERVER_G
     if(NOT EXISTS "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}" OR IS_DIRECTORY "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}")
         message(FATAL_ERROR "Set GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC to the multiplayer sample GameLogic library")
     endif()
-    if(APPLE)
-        set(client_fixture_type SHARED)
-    else()
-        set(client_fixture_type MODULE)
-    endif()
-    add_library(ClientControlFixture ${client_fixture_type} ClientControlFixture.cpp ScriptDomainFixture.cpp)
-    target_link_libraries(ClientControlFixture PRIVATE GameSproutHost::Api GameSproutFramework::Framework ${player_sdl})
-    add_library(ServerControlFixture ${client_fixture_type} ScriptDomainFixture.cpp)
-    target_compile_definitions(ServerControlFixture PRIVATE TEST_SERVER_TARGET)
-    target_link_libraries(ServerControlFixture PRIVATE GameSproutHost::Api GameSproutFramework::Framework)
-    add_dependencies(ServerHostingPackage ClientControlFixture ServerControlFixture GPlayer)
     add_test(NAME Player.Multiplayer COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_CURRENT_SOURCE_DIR}/check_clients.py" "$<TARGET_FILE:GameSproutServer>"
         "$<TARGET_FILE:GPlayer>" "${GAMESPROUT_TEST_MULTIPLAYER_GAMELOGIC}" "${GAMESPROUT_TEST_MULTIPLAYER_SERVER_GAMELOGIC}"

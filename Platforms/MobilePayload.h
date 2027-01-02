@@ -43,7 +43,7 @@ inline bool Hex(char value) {
 }
 
 inline bool ValidName(std::string_view name) {
-    if (name == "Player.json" || name == "ProjectSettings.json") return true;
+    if (name == "Player.json" || name == "ProjectSettings.json" || name == "Config/Config.bin") return true;
     constexpr std::string_view directory = "Artifact/";
     constexpr std::string_view suffix = ".gsasset";
     if (!name.starts_with(directory) || !name.ends_with(suffix)) return false;
@@ -67,6 +67,7 @@ inline bool WriteFiles(SDL_IOStream* stream, const std::filesystem::path& direct
         std::string name(static_cast<std::size_t>(nameSize), '\0');
         if (!Read(stream, name.data(), name.size()) || !ValidName(name)) return false;
         const auto file = directory / name;
+        if (name == "Config/Config.bin" && !std::filesystem::create_directory(directory / "Config")) return false;
         if (std::filesystem::exists(file)) return false;
         std::ofstream output(file, std::ios::binary);
         if (!output) return false;

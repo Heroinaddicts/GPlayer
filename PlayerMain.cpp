@@ -11,6 +11,7 @@
 #include "PackagedGameLogic.h"
 #include "Replication/GameLogicVersion.h"
 #include <Session.h>
+#include <GameSproutFramework/ConfigData.hpp>
 #include <SDL3/SDL_platform_defines.h>
 #if !defined(SDL_PLATFORM_IOS) && !defined(SDL_PLATFORM_ANDROID) && !defined(GPLAYER_HARMONYOS)
 #define SDL_MAIN_HANDLED
@@ -58,6 +59,7 @@ struct PlayerSession {
     GPlayer::PlayerLog Log;
     GPlayer::Package Package;
     IGRuntime* Runtime = nullptr;
+    GFramework::ConfigDataBinding Config;
     GRuntime::IRuntimeViewport* Viewport = nullptr;
     GPlayer::FramePolicy Pacing;
     GRuntime::IRuntimeServiceRegistry* Services = nullptr;
@@ -123,6 +125,7 @@ struct PlayerSession {
         }
         InputDevices.Shutdown();
         delete Viewport;
+        Config.Reset();
         if (Runtime) Runtime->UnregisterLogListener(&Log);
         delete Runtime;
 #if defined(_WIN32)
@@ -427,6 +430,7 @@ bool RunPlayer(PlayerSession& player, const LaunchOptions& options, std::string&
     // it before registering any modules or loading the first scene.
     if (!player.Runtime->SetScriptExecutionDomain(GRuntime::ScriptExecutionDomain::Client, error)) return false;
     player.Runtime->SetResourceProvider(&player.Package);
+    if (!player.Config.Publish(player.Runtime, player.Package.ConfigData(), error)) return false;
     GRuntime::RuntimeProjectSettings settings;
     if (!player.Package.ReadProjectSettings(settings, error, options.Physics)) return false;
     // The built-in client applies the settings only after admission preparation.

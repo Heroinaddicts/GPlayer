@@ -35,9 +35,11 @@ cmake -DBUILD_DIRECTORY="$work/build" \
 
 [共享 CMake 函数](../../../Tools/LinuxFrameworkVersion.cmake) 从同一份公开头读取模块版本。`.gsframework` 长 19 字节，依次为 ASCII 前缀 `GSFRWK:`、左侧补零至 10 位的十进制版本号、`!` 和一个 NUL。
 
-[ReplicationWire.cpp](ReplicationWire.cpp) 只编入 Linux 服务端。它与握手及入场控制消息共用 [ReplicationWire.h](../../Api/ReplicationWire.h) 的协议标识。`.gswire` 当前为 10 字节，依次为 ASCII `GS.REPL.9` 和一个 NUL。`.gsframework` 需同时标明 Framework 模块 ABI 7。两项标记独立核对，任一不符都必须重建。项目自定义 Host 仍使用项目协议。所有服务器 GameLogic 都需要相同的 `.gsframework` 标记，以及版本 7、目标端 1 和唯一的 `GetGameSproutServerTarget` 端标识。构建脚本工具时使用 `--target server`。
+[ReplicationWire.cpp](ReplicationWire.cpp) 只编入 Linux 服务端。它与握手及入场控制消息共用 [ReplicationWire.h](../../Api/ReplicationWire.h) 的协议标识。`.gswire` 当前为 10 字节，依次为 ASCII `GS.REPL.9` 和一个 NUL。`.gsconfig` 取自 [IConfigData::ServiceName](../../../GameSproutFramework/Api/GameSproutFramework/ConfigData.hpp)，当前为 ASCII `GFramework.ConfigData.1` 和一个 NUL，共 24 字节。即使项目没有配置表，宿主也必须声明该能力。
 
-[模板校验](CheckServerMarkers.cmake) 在 `strip --strip-unneeded` 后用 GNU `readelf -SW` 定位两节，每节都必须唯一、已分配、只读且不可执行，类型为 `PROGBITS`。脚本按文件偏移逐字节核对各节。其他位置的同名字符串无效。模板不额外附带版本文件。
+[模板校验](CheckServerMarkers.cmake) 在 `strip --strip-unneeded` 后用 GNU `readelf -SW` 定位 `.gsframework`、`.gswire` 和 `.gsconfig`，每节都必须唯一、已分配、只读且不可执行，类型为 `PROGBITS`。脚本按文件偏移逐字节核对各节。其他位置的同名字符串无效。模板不额外附带版本文件。
+
+项目自定义 Host 仍使用项目协议。所有服务器 GameLogic 都需要与宿主相同的 `.gsframework` 标记，以及版本 7、目标端 1 和唯一的 `GetGameSproutServerTarget` 端标识。构建脚本工具时使用 `--target server`。
 
 更新时，原目录中的 x86-64 ELF 可以缺少标记。新服务器的标记缺失、重复、格式错误或与当前头文件不符时，构建在安装任一新文件前停止，原模板保持不变。此时检查本次构建采用的 Server 源码、Framework 头文件和工具脚本是否来自同一版本，重新构建模板与项目脚本。
 

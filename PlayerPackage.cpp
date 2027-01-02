@@ -1,5 +1,7 @@
 #include "PlayerPackage.h"
 #include "PreparedArtifactDependencies.h"
+#include "PreparedConfig.h"
+#include "../GameSproutFramework/Api/GameSproutFramework/ConfigReader.hpp"
 #include "RuntimeBuiltinResources.h"
 #include "PreparedProjectSettings.h"
 #include "ValueBinary.h"
@@ -59,6 +61,39 @@ bool ReadTextFile(const std::filesystem::path& path, std::string& text, std::str
     if (file.seekg(0) && file.read(text.data(), static_cast<std::streamsize>(text.size()))) return true;
     error = "Cannot read packaged file: " + DisplayPath(path);
     return false;
+}
+
+bool ReadConfig(const std::filesystem::path& directory, const Json::Value& record,
+                std::shared_ptr<const std::vector<std::uint8_t>>& data, std::string& error) {
+    namespace fs = std::filesystem;
+    using namespace GFramework::ConfigDetail;
+    const auto path = PackageFilePath(directory / "Config" / "Config.bin");
+    if (!PreparedResources::ValidConfigRecord(record) || record["Size"].asUInt64() < HeaderSize ||
+        record["Size"].asUInt64() > MaxFileBytes) {
+        error = "Invalid Player.json Config metadata for " + DisplayPath(path);
+        return false;
+    }
+    std::error_code ec;
+    if (!fs::is_directory(fs::symlink_status(path.parent_path(), ec)) ||
+        !fs::is_regular_file(fs::symlink_status(path, ec))) {
+        error = "Missing or invalid packaged file: " + DisplayPath(path);
+        return false;
+    }
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    const auto size = static_cast<std::streamsize>(record["Size"].asUInt64());
+    if (!input || input.tellg() != size || !input.seekg(0)) {
+        error = "Cannot open packaged file or incorrect size: " + DisplayPath(path);
+        return false;
+    }
+    auto bytes = std::make_shared<std::vector<std::uint8_t>>(static_cast<std::size_t>(size));
+    if (!input.read(reinterpret_cast<char*>(bytes->data()), size) ||
+        PreparedResources::ConfigChecksum(*bytes) != record["Fnv64"].asUInt64()) {
+        error = "Unreadable or damaged packaged file: " + DisplayPath(path);
+        return false;
+    }
+    if (!CheckEnvelope(*bytes, error)) return false;
+    data = std::move(bytes);
+    return true;
 }
 }
 
@@ -141,6 +176,9 @@ bool Package::Open(const std::filesystem::path& directory, std::string& error) {
         }
         scenes.push_back(std::move(key));
     }
+    std::shared_ptr<const std::vector<std::uint8_t>> config;
+    if (manifest.isMember("Config") && !ReadConfig(directory, manifest["Config"], config, error)) return false;
+    _Config = std::move(config);
     _Joining.reset();
     _ResidentOnly = false;
     _Resident.clear();
